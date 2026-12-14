@@ -9,6 +9,12 @@ import numpy as np
 import torch
 
 from atlasfold.common import featurize, protein, residue_constants
+from atlasfold.data.template_input import (
+    ChainTemplates,
+    featurize_templates,
+    validate_templates,
+)
+from atlasfold.data.template_input import TemplateInput as TemplateInput
 from atlasfold.model import AtlasFold_Multimer, SamplingConfig
 from atlasfold.model.utils import confidence_metrics
 from atlasfold.runner import SampleKey, autocast_context, seed_context
@@ -20,13 +26,16 @@ class MultimerInput(NamedTuple):
 
     name: str
     chains: Sequence[str]
+    templates: ChainTemplates | None = None
 
     @property
     def length(self) -> int:
         return sum(len(chain) for chain in self.chains)
 
 
-MultimerInputLike: TypeAlias = MultimerInput | tuple[str, Sequence[str]]
+MultimerInputLike: TypeAlias = (
+    MultimerInput | tuple[str, Sequence[str]] | tuple[str, Sequence[str], ChainTemplates]
+)
 
 
 def _sanitize_sequence(name: str, sequence: str) -> str:
@@ -190,6 +199,7 @@ class MultimerFoldingRunner:
         name: str,
         chains: Sequence[str],
         *,
+        templates: ChainTemplates | None = None,
         num_samples: int = 5,
         seeds: int | Sequence[int] = 1,
         num_recycles: int = 10,
@@ -200,7 +210,7 @@ class MultimerFoldingRunner:
     ) -> MultimerFoldingOutput:
         return next(
             self.fold_iter(
-                [MultimerInput(name, chains)],
+                [MultimerInput(name, chains, templates)],
                 num_samples=num_samples,
                 seeds=seeds,
                 num_recycles=num_recycles,
@@ -268,11 +278,11 @@ class MultimerFoldingRunner:
 
         normalized_inputs = self._normalize_inputs(inputs)
         bucketed_inputs = self._bucket_inputs(normalized_inputs, length_buckets)
-        for bucket_length, complexes in self._iter_batch(
+        for bucket_length, complexes, templates in self._iter_batch(
             bucketed_inputs, max_tokens_per_batch
         ):
             batch_size = len(complexes)
-            batch = self._make_batch_features(complexes, bucket_length)
+            batch = self._make_batch_features(complexes, bucket_length, templates)
 
             model_outputs: list[dict[SampleKey, ProteinMultimerOutput]] = [
                 {} for _ in range(batch_size)
@@ -381,7 +391,9 @@ class MultimerFoldingRunner:
             ]
             if any(len(chain) == 0 for chain in chains):
                 raise ValueError(f"Input ({item.name}) has an empty chain.")
-            normalized.append(MultimerInput(item.name, chains))
+            if item.templates is not None:
+                validate_templates(item.name, len(chains), item.templates)
+            normalized.append(item._replace(chains=chains))
         return normalized
 
     @classmethod
@@ -403,7 +415,7 @@ class MultimerFoldingRunner:
         self,
         bucketed_inputs: dict[int, list[MultimerInput]],
         max_tokens_per_batch: int,
-    ) -> Iterator[tuple[int, list[protein.ProteinMultimer]]]:
+    ) -> Iterator[tuple[int, list[protein.ProteinMultimer], list[ChainTemplates | None]]]:
         for bucket_length in sorted(bucketed_inputs):
             bucket_items = bucketed_inputs[bucket_length]
             batch_size = max(1, max_tokens_per_batch // bucket_length)
@@ -413,7 +425,8 @@ class MultimerFoldingRunner:
                     protein.ProteinMultimer.get_empty(item.name, list(item.chains))
                     for item in chunk
                 ]
-                yield bucket_length, complexes
+                templates = [item.templates for item in chunk]
+                yield bucket_length, complexes, templates
 
     @staticmethod
     def _get_length_bucket(
@@ -446,6 +459,7 @@ class MultimerFoldingRunner:
         cls,
         complexes: Sequence[protein.ProteinMultimer],
         bucket_length: int,
+        templates: Sequence[ChainTemplates | None] = (),
     ) -> dict[str, np.ndarray]:
         feats = [
             featurize.featurize_complex(
@@ -462,6 +476,17 @@ class MultimerFoldingRunner:
             cls._pad_to_lengths(feat, residue_length=bucket_length, lm_length=lm_length)
             for feat in feats
         ]
+        # The template axis is shared across the batch. The residue axis excludes
+        # the LM's per-chain BOS and EOS tokens.
+        num_templates = max(
+            (len(hits) for target in templates if target for hits in target.values()),
+            default=0,
+        )
+        if num_templates:
+            for feat, target, specs in zip(feats, complexes, templates, strict=True):
+                feat.update(
+                    featurize_templates(target, specs or {}, num_templates, bucket_length)
+                )
         return {k: np.stack([feat[k] for feat in feats], axis=0) for k in feats[0]}
 
     @staticmethod

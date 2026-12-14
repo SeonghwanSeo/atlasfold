@@ -21,7 +21,6 @@ pip install cuequivariance_torch cuequivariance_ops_cu12 cuequivariance_ops_torc
 
 Each FASTA record describes one target.
 Use distinct target names in the FASTA headers; each name determines its output subdirectory.
-The released CLI accepts sequences only, without templates.
 
 ### Monomer
 
@@ -54,6 +53,39 @@ Both commands write structures, confidence summaries, and completion markers aut
 See [Command-line options](#command-line-options) for the complete option reference.
 Measured GPU memory and runtime across sequence lengths are available in the [performance guide](performance.md).
 
+### Multimer templates
+
+AtlasFold-M supports templates.
+
+Save this example as `templates.json` to assign a template to the first chain of `complex_a`.
+
+```json
+{
+  "complex_a": {
+    "A": [{
+      "path": "reference.cif",
+      "query_indices": [0, 1, 3],
+      "template_indices": [2, 3, 4]
+    }]
+  }
+}
+```
+
+```bash
+atlasfold multimer -i multimers.fasta --templates templates.json -o predictions/templated
+```
+
+The template input format is similar to AlphaFold's.
+Target names correspond to the first word of each FASTA header.
+Chain IDs follow the FASTA order (`A`, `B`, …).
+Each chain supports up to three templates.
+
+- `path` specifies a single-chain mmCIF file using an absolute path or a path relative to the JSON file.
+- `query_indices` and `template_indices` specify corresponding zero-based residue indices in the full sequences.
+
+Both index lists must be strictly increasing and of equal length.
+Unresolved residues retain their sequence indices and are masked automatically.
+
 ## Multi-GPU inference
 
 Use `--gpu-ids` with either CLI subcommand to process multiple FASTA targets across GPUs on one machine:
@@ -72,13 +104,14 @@ atlasfold multimer --input-fasta multimers.fasta --out-dir predictions/multimers
 ## Command-line options
 
 Run `atlasfold monomer --help` or `atlasfold multimer --help` for all options.
-Both commands accept the options below.
+Both commands accept the options below unless marked multimer only.
 Defaults are shared unless shown as monomer / multimer.
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `-i`, `--input-fasta` | Required | Input FASTA: one protein per monomer record, or one complex per multimer record with chains separated by `:`. |
 | `-o`, `--out-dir` | Required | Output directory, with one subdirectory per target. |
+| `--templates` | None | JSON file assigning [templates](#multimer-templates) to targets and chains (multimer only). |
 | `--seeds` | `1` | One or more inference seeds. |
 | `--num-samples` | `5` | Diffusion predictions per target/seed. |
 | `--num-recycles` | `4` / `10` | Model recycling iterations after the initial trunk pass. |
