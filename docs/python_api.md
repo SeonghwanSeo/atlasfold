@@ -99,8 +99,22 @@ print(result.best.confidence_scores["complex"])
 The Python multimer API requires pre-split chain sequences and does not split strings on `:`.
 Colon-delimited chains are supported only by the FASTA input used by the multimer CLI.
 
-AtlasFold-M contains a template module used during training, but the released runner and CLI are sequence-only and do not accept templates.
-The reported FoldBench results were generated without templates.
+### Multimer templates
+
+Pass [templates](inference.md#multimer-templates) by query chain ID to `fold()`.
+
+```python
+from atlasfold.runner_multimer import TemplateInput
+
+chains = ["MKTAYIAKQRQISFVKSHFS", "GGHVDHGKSTTTGHLIYK"]
+template = TemplateInput(
+    path="reference.cif",
+    query_indices=[0, 1, 3],
+    template_indices=[2, 3, 4],
+)
+templates = {"A": [template]}
+result = runner.fold("complex_a", chains, templates=templates)
+```
 
 ## Inputs
 
@@ -115,15 +129,19 @@ monomer_inputs = [
 ]
 ```
 
-Multimer iterators accept `MultimerInput` objects or equivalent `(name, chains)` tuples:
+Multimer iterators accept `MultimerInput` objects, `(name, chains)` tuples, or `(name, chains, templates)` tuples.
+The `templates` field defaults to `None`.
+This example uses the [templates defined above](#multimer-templates) for `complex_a` only.
 
 ```python
 from atlasfold.runner_multimer import MultimerInput
 
 multimer_inputs = [
-    MultimerInput("complex_a", ["MKTAYIAK", "GGHVDHGK"]),
+    MultimerInput("complex_a", chains, templates=templates),
     ("complex_b", ["GILGYTEH", "QQLLQYFQ"]),
 ]
+for prediction in runner.fold_iter(multimer_inputs):
+    print(prediction.name, prediction.best.iptm)
 ```
 
 The runners remove sequence whitespace, convert residues to uppercase, and replace nonstandard residues with `X` while emitting a warning.

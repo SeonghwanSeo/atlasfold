@@ -16,9 +16,11 @@ The processed AtlasFold monomer and multimer training data are distributed from 
 | `disordered_pdb_afm` | AlphaFold-Multimer-predicted multimer distillation structures | 29,431 complexes |
 | `rcsb_multimer_val` | Protein-complex validation targets | 512 complexes |
 
-Multimer complexes can provide multiple effective samples through chain and interface sampling. `rcsb_multimer` provides 1,125,363 effective samples and `disordered_pdb_afm` provides 176,472 effective samples.
+Multimer complexes can provide multiple effective samples through chain and interface sampling.
+`rcsb_multimer` provides 1,125,363 effective samples and `disordered_pdb_afm` provides 176,472 effective samples.
 
-`disordered_pdb_esm` records an intermediate monomer dataset used during early development. The released final monomer stage configurations use `disordered_pdb_af2`.
+`disordered_pdb_esm` records an intermediate monomer dataset used during early development.
+The released final monomer stage configurations use `disordered_pdb_af2`.
 
 ## Directory layout
 
@@ -35,7 +37,9 @@ atlasfold_data/
 └── rcsb_multimer_val/
 ```
 
-Each dataset directory contains a `manifest.msgpack` metadata file and a `structure.lmdb/` structure database. Some datasets also include sequence files, cluster assignments, preprocessing metadata, or template resources. `rcsb_multimer` includes `template.lmdb/`, `template_mapping.lmdb/`, and `template_manifest.msgpack` for template-based training.
+Each dataset directory contains a `manifest.msgpack` metadata file and a `structure.lmdb/` structure database.
+Some datasets also include sequence files, cluster assignments, preprocessing metadata, or template resources.
+`rcsb_multimer` includes `template.lmdb/`, `template_mapping.lmdb/`, and `template_manifest.msgpack` for template-based training.
 
 ## Training configuration
 
@@ -47,12 +51,17 @@ train:
     data_root: /path/to/atlasfold_data
 ```
 
-The released monomer configurations use `rcsb`, `disordered_pdb_af2`, `mgnify_long`, and `mgnify_short`, with `cameo_val` for validation. The multimer configurations use `rcsb_multimer`, `disordered_pdb_afm`, `mgnify_long`, and `mgnify_short`, with `rcsb_multimer_val` for validation. Exact sampling weights differ by stage and are recorded in `configs/monomer/` and `configs/multimer/`.
+The released monomer configurations use `rcsb`, `disordered_pdb_af2`, `mgnify_long`, and `mgnify_short`, with `cameo_val` for validation.
+The multimer configurations use `rcsb_multimer`, `disordered_pdb_afm`, `mgnify_long`, and `mgnify_short`, with `rcsb_multimer_val` for validation.
+Exact sampling weights differ by stage and are recorded in `configs/monomer/` and `configs/multimer/`.
 
 ## Preprocessing
 
-The repository contains preprocessing workflows under `scripts/preprocess/` and `scripts/preprocess_multimer/`. Follow the README in each source directory and execute its numbered scripts in order. These scripts document how RCSB, distillation, validation, and template resources were converted to the released LMDB format.
+The repository contains preprocessing workflows under `scripts/preprocess/` and `scripts/preprocess_multimer/`.
+Follow the README in each source directory and execute its numbered scripts in order.
+These scripts document how RCSB, distillation, validation, and template resources were converted to the released LMDB format.
 
 ## Data terms
 
-The AtlasFold source code, model weights, and released datasets are distributed under the MIT License. Underlying source records may remain subject to their original providers' terms; consult the RCSB PDB, MGnify, AlphaFold, ESMFold, and other upstream data providers before redistribution or commercial use.
+The AtlasFold source code, model weights, and released datasets are distributed under the MIT License.
+Underlying source records may remain subject to their original providers' terms; consult the RCSB PDB, MGnify, AlphaFold, ESMFold, and other upstream data providers before redistribution or commercial use.

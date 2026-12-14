@@ -41,6 +41,11 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
 
     inference.add_argument(
+        "--templates",
+        type=Path,
+        help="Optional JSON file mapping query chains to templates.",
+    )
+    inference.add_argument(
         "--num-recycles",
         type=int,
         default=10,
@@ -184,6 +189,7 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     import torch
 
     from atlasfold.data.fasta import read_fasta
+    from atlasfold.data.template_input import load_template_json, validate_templates
     from atlasfold.model import AtlasFold_Multimer, SamplingConfig
     from atlasfold.pretrained import load_model as load_pretrained_model
     from atlasfold.runner_multimer import (
@@ -246,6 +252,16 @@ def run(args: argparse.Namespace, inputs=None) -> None:
                 f"Duplicates: {sorted(set(duplicates))}"
             )
 
+        if args.templates is not None:
+            templates = load_template_json(args.templates)
+            unknown = set(templates) - seen
+            if unknown:
+                raise ValueError(
+                    f"Unknown FASTA targets in {args.templates}: {sorted(unknown)}"
+                )
+            inputs = [
+                item._replace(templates=templates.get(item.name)) for item in inputs
+            ]
         return inputs
 
     def load_model(
@@ -427,6 +443,10 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     if len(inputs) == 0:
         logger.info("All targets are complete. Nothing to do.")
         return
+
+    for item in inputs:
+        if item.templates is not None:
+            validate_templates(item.name, len(item.chains), item.templates)
 
     if getattr(args, "gpu_ids", None) is not None:
         multigpu.run(args, inputs, "multimer", logger)

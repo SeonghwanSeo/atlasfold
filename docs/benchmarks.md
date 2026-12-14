@@ -2,7 +2,9 @@
 
 ## Release contents
 
-The benchmark FASTA files are included under [`assets/benchmarks/`](../assets/benchmarks/). The benchmark release is distributed from [Google Drive](https://drive.google.com/drive/folders/1KjhQe4yvLMSBEJdxXZ6oC9Wi-pw5a439) and contains CAMEO22, CASP14, and CASP15 structure predictions and FoldBench evaluation results. All metrics were computed with OpenStructure 2.9.1.
+The benchmark FASTA files are included under [`assets/benchmarks/`](../assets/benchmarks/).
+The benchmark release is distributed from [Google Drive](https://drive.google.com/drive/folders/1KjhQe4yvLMSBEJdxXZ6oC9Wi-pw5a439) and contains CAMEO22, CASP14, and CASP15 structure predictions and FoldBench evaluation results.
+All metrics were computed with OpenStructure 2.9.1.
 
 ## Monomer protocol
 
@@ -66,7 +68,8 @@ The settings for each five-seed evaluation subset are:
 
 For confidence-based selection, we use the official ranking score for each model.
 
-To reduce seed-to-seed variation, we generate predictions for ten seeds (`1`–`10`) and evaluate every 5-of-10 seed combination (`C(10,5) = 252`). Each combination contains 25 candidates, and the reported performance is the mean over all combinations.
+To reduce seed-to-seed variation, we generate predictions for ten seeds (`1`–`10`) and evaluate every 5-of-10 seed combination (`C(10,5) = 252`).
+Each combination contains 25 candidates, and the reported performance is the mean over all combinations.
 
 Generate the released AtlasFold-M predictions with:
 

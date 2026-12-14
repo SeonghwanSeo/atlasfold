@@ -1,6 +1,7 @@
 # Training AtlasFold
 
-This guide covers AtlasFold monomer training and AtlasFold-M fine-tuning. AtlasLM model code and pretrained/intermediate weights are included in the release, but the AtlasLM pretraining pipeline is not part of this repository.
+This guide covers AtlasFold monomer training and AtlasFold-M fine-tuning.
+AtlasLM model code and pretrained/intermediate weights are included in the release, but the AtlasLM pretraining pipeline is not part of this repository.
 
 ## Requirements
 
@@ -10,15 +11,20 @@ Install the repository with folding and training dependencies:
 pip install -e ".[fold,train]"
 ```
 
-The training entry points use cuEquivariance when installed and otherwise native Torch. See the [inference guide](inference.md) for optional cuEquivariance installation. The Triton backend is inference-only.
+The training entry points use cuEquivariance when installed and otherwise native Torch.
+See the [inference guide](inference.md) for optional cuEquivariance installation.
+The Triton backend is inference-only.
 
-Training requires Python 3.10 or later, CUDA GPUs, and enough aggregate devices to divide the configured global batch size exactly. The released configurations use mixed BF16 precision, per-device batch size 1, and global batch size 256.
+Training requires Python 3.10 or later, CUDA GPUs, and enough aggregate devices to divide the configured global batch size exactly.
+The released configurations use mixed BF16 precision, per-device batch size 1, and global batch size 256.
 
-The structure models use `atlaslm-3b-base`. Its final weights are downloaded from Hugging Face on the first run unless `model.lm_path` is set to a local file.
+The structure models use `atlaslm-3b-base`.
+Its final weights are downloaded from Hugging Face on the first run unless `model.lm_path` is set to a local file.
 
 ## Training data
 
-Download and extract the processed datasets from the [AtlasFold structural-data folder](https://drive.google.com/drive/folders/1EiRTKSUL3iD_MQ_0qmj5Sb-2KMh-3kmS). See the [data guide](data.md) for dataset counts, directory layout, and provenance.
+Download and extract the processed datasets from the [AtlasFold structural-data folder](https://drive.google.com/drive/folders/1EiRTKSUL3iD_MQ_0qmj5Sb-2KMh-3kmS).
+See the [data guide](data.md) for dataset counts, directory layout, and provenance.
 
 Point the configuration at the extracted root either by editing the stage YAML or with a command-line override:
 
@@ -28,11 +34,13 @@ python scripts/train_monomer.py configs/monomer/train_stage1.yaml \
     --override train.data.data_root=/path/to/atlasfold_data
 ```
 
-The directory must contain the dataset names referenced by the selected stage configuration. In particular, monomer stages use `rcsb`, `disordered_pdb_af2`, `mgnify_long`, `mgnify_short`, and `cameo_val`; multimer stages use `rcsb_multimer`, `disordered_pdb_afm`, `mgnify_long`, `mgnify_short`, and `rcsb_multimer_val`.
+The directory must contain the dataset names referenced by the selected stage configuration.
+In particular, monomer stages use `rcsb`, `disordered_pdb_af2`, `mgnify_long`, `mgnify_short`, and `cameo_val`; multimer stages use `rcsb_multimer`, `disordered_pdb_afm`, `mgnify_long`, `mgnify_short`, and `rcsb_multimer_val`.
 
 ## Released checkpoints
 
-Final inference weights are hosted on Hugging Face. Stage handoff checkpoints are in the [intermediate-checkpoint folder](https://drive.google.com/drive/folders/1TDz2Ng4-zYfpTxlqg5wD3MkzwJyL2gTm).
+Final inference weights are hosted on Hugging Face.
+Stage handoff checkpoints are in the [intermediate-checkpoint folder](https://drive.google.com/drive/folders/1TDz2Ng4-zYfpTxlqg5wD3MkzwJyL2gTm).
 
 | Model | Released intermediate checkpoint | Training position |
 | --- | --- | ---: |
@@ -43,11 +51,13 @@ Final inference weights are hosted on Hugging Face. Stage handoff checkpoints ar
 | AtlasFold-M | `atlasfold-m-stage1-21k.ckpt` | End of multimer stage 1 |
 | AtlasFold-M | `atlasfold-m-stage2-23k.ckpt` | End of multimer stage 2 |
 
-The final AtlasFold monomer checkpoint follows stage 4 at 100k total updates, and the final AtlasFold-M checkpoint follows stage 3 at 25k multimer fine-tuning updates. Use the Hugging Face weights for inference and the intermediate checkpoints for stage-to-stage training continuation.
+The final AtlasFold monomer checkpoint follows stage 4 at 100k total updates, and the final AtlasFold-M checkpoint follows stage 3 at 25k multimer fine-tuning updates.
+Use the Hugging Face weights for inference and the intermediate checkpoints for stage-to-stage training continuation.
 
 ## Check a configuration
 
-Run a short debug job before a full distributed job. Debug mode uses one GPU, zero data-loader workers, 50 training batches, and 10 validation batches.
+Run a short debug job before a full distributed job.
+Debug mode uses one GPU, zero data-loader workers, 50 training batches, and 10 validation batches.
 
 ```bash
 python scripts/train_monomer.py configs/monomer/train_stage1.yaml \
@@ -60,7 +70,8 @@ python scripts/train_multimer.py configs/multimer/train_stage1.yaml \
     --override train.data.data_root=/path/to/atlasfold_data
 ```
 
-The debug flag shortens the run but does not reduce the configured crop length or diffusion batch size. Apply explicit overrides if the debug job exceeds device memory.
+The debug flag shortens the run but does not reduce the configured crop length or diffusion batch size.
+Apply explicit overrides if the debug job exceeds device memory.
 
 ## Monomer training
 
@@ -73,7 +84,8 @@ AtlasFold monomer training uses four progressively longer crop stages:
 | 3 | 8k | 512 | 1,024 | Stage 2 checkpoint |
 | 4 | 2k | 640 | 1,280 | Stage 3 checkpoint; trunk initialized from EMA and frozen |
 
-AtlasLM remains frozen throughout structure training. Start stage 1 with:
+AtlasLM remains frozen throughout structure training.
+Start stage 1 with:
 
 ```bash
 python scripts/train_monomer.py configs/monomer/train_stage1.yaml \
@@ -96,7 +108,8 @@ python scripts/train_monomer.py configs/monomer/train_stage2.yaml \
         train.load_opt_state=false
 ```
 
-Use `configs/monomer/train_stage3.yaml` with `atlasfold-stage2-90k.pth` for stage 3, then `configs/monomer/train_stage4.yaml` with `atlasfold-stage3-98k.pth` for stage 4. Stage 4's configuration freezes the trunk, initializes it from EMA weights, and uses a fixed maximum learning rate of `1e-3`.
+Use `configs/monomer/train_stage3.yaml` with `atlasfold-stage2-90k.pth` for stage 3, then `configs/monomer/train_stage4.yaml` with `atlasfold-stage3-98k.pth` for stage 4.
+Stage 4's configuration freezes the trunk, initializes it from EMA weights, and uses a fixed maximum learning rate of `1e-3`.
 
 ## Multimer fine-tuning
 
@@ -132,7 +145,8 @@ python scripts/train_multimer.py configs/multimer/train_stage2.yaml \
         train.load_opt_state=false
 ```
 
-Use `configs/multimer/train_stage3.yaml` with `atlasfold-m-stage2-23k.ckpt` for stage 3. Stage 3 freezes the trunk and initializes it from EMA weights.
+Use `configs/multimer/train_stage3.yaml` with `atlasfold-m-stage2-23k.ckpt` for stage 3.
+Stage 3 freezes the trunk and initializes it from EMA weights.
 
 ## Distributed batch size
 
@@ -142,11 +156,14 @@ The training scripts set gradient accumulation so that:
 global_batch_size = batch_size * num_nodes * num_gpus * accumulate_grad_batches
 ```
 
-`global_batch_size` must be divisible by `batch_size * num_nodes * num_gpus`. The released configuration uses `global_batch_size=256` and `batch_size=1`. Change `train.data.global_batch_size` only when intentionally changing the optimization schedule.
+`global_batch_size` must be divisible by `batch_size * num_nodes * num_gpus`.
+The released configuration uses `global_batch_size=256` and `batch_size=1`.
+Change `train.data.global_batch_size` only when intentionally changing the optimization schedule.
 
 ## Configuration overrides
 
-`--override` accepts one or more OmegaConf dot-list assignments. Put all assignments after one `--override` flag:
+`--override` accepts one or more OmegaConf dot-list assignments.
+Put all assignments after one `--override` flag:
 
 ```bash
 python scripts/train_monomer.py configs/monomer/train_stage1.yaml \
@@ -157,13 +174,17 @@ python scripts/train_monomer.py configs/monomer/train_stage1.yaml \
         train.wandb.use=false
 ```
 
-Command-line options such as `--out_dir`, `--num_nodes`, `--num_gpus`, and `--num_workers` override the corresponding configuration values. `--wandb` and `--compile` enable their respective features.
+Command-line options such as `--out_dir`, `--num_nodes`, `--num_gpus`, and `--num_workers` override the corresponding configuration values.
+`--wandb` and `--compile` enable their respective features.
 
 ## Memory tuning
 
 ### Activation checkpointing
 
-`blocks_per_ckpt` controls activation checkpointing for the trunk, diffusion head, confidence head, and multimer template module. `null` disables checkpointing for that stack. A positive integer groups that many consecutive blocks into each checkpointed region; `1` checkpoints every block and minimizes peak activation memory at the cost of recomputation. Larger values create fewer checkpointed regions and generally trade more memory for speed.
+`blocks_per_ckpt` controls activation checkpointing for the trunk, diffusion head, confidence head, and multimer template module.
+`null` disables checkpointing for that stack.
+A positive integer groups that many consecutive blocks into each checkpointed region; `1` checkpoints every block and minimizes peak activation memory at the cost of recomputation.
+Larger values create fewer checkpointed regions and generally trade more memory for speed.
 
 ```yaml
 model:
@@ -178,11 +199,15 @@ model:
     blocks_per_ckpt: 1
 ```
 
-Checkpointing is applied only while a stack is training with gradients enabled. It does not affect inference or a frozen trunk.
+Checkpointing is applied only while a stack is training with gradients enabled.
+It does not affect inference or a frozen trunk.
 
 ### Smooth-lDDT loss chunking
 
-The smooth-lDDT loss constructs pairwise atom-distance tensors for each diffusion sample. `train.loss.diffusion_loss.smooth_lddt_loss.chunk_size` controls how many diffusion samples are evaluated in each checkpointed loss chunk. `null` evaluates all samples together without loss checkpointing; a smaller positive integer lowers peak memory but increases backward recomputation. `1` gives the lowest-memory setting.
+The smooth-lDDT loss constructs pairwise atom-distance tensors for each diffusion sample.
+`train.loss.diffusion_loss.smooth_lddt_loss.chunk_size` controls how many diffusion samples are evaluated in each checkpointed loss chunk.
+`null` evaluates all samples together without loss checkpointing; a smaller positive integer lowers peak memory but increases backward recomputation.
+`1` gives the lowest-memory setting.
 
 ```yaml
 train:
@@ -192,8 +217,10 @@ train:
         chunk_size: 1
 ```
 
-This option matters only when `train.loss.weights.smooth_lddt` is greater than zero. Chunking operates over diffusion samples, not residues, so it does not remove the quadratic dependence on crop length.
+This option matters only when `train.loss.weights.smooth_lddt` is greater than zero.
+Chunking operates over diffusion samples, not residues, so it does not remove the quadratic dependence on crop length.
 
 ### Pairwise-distance kernel
 
-`train.loss.diffusion_loss.smooth_lddt_loss.use_kernel` enables the optimized pairwise-distance kernel used by the smooth-lDDT loss. Set it to `false` when the kernel is unavailable; this uses the equivalent PyTorch calculation with higher peak memory.
+`train.loss.diffusion_loss.smooth_lddt_loss.use_kernel` enables the optimized pairwise-distance kernel used by the smooth-lDDT loss.
+Set it to `false` when the kernel is unavailable; this uses the equivalent PyTorch calculation with higher peak memory.
