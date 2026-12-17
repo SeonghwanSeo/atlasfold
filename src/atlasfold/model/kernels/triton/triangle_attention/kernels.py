@@ -19,6 +19,8 @@ The implementation materializes shared pair bias once, fuses QKV projection
 with attention, and uses a separate gated epilogue.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -385,9 +387,21 @@ def triangle_attn_forward(
         return (B * N, H, triton.cdiv(N, meta["BLOCK_M"]))
 
     attention_kernel = triangle_attn_kernel
-    attention_config = dict(
-        ATTENTION_CONFIG if tuned_shape else _DEFAULT_ATTENTION_CONFIG
+    device_index = (
+        X_ln.device.index
+        if X_ln.device.index is not None
+        else torch.cuda.current_device()
     )
+    high_shared_mem = (
+        X_ln.element_size() <= 2
+        and _device_shared_memory_optin(device_index) >= 160 * 1024
+    )
+    if tuned_shape:
+        attention_config = dict(
+            ATTENTION_CONFIG if high_shared_mem else ATTENTION_CONFIG_LOW_SRAM
+        )
+    else:
+        attention_config = dict(_DEFAULT_ATTENTION_CONFIG)
 
     attention_kernel[grid_a](
         X_ln,
@@ -436,8 +450,15 @@ def triangle_attn_forward(
     return original_out
 
 
+@functools.cache
+def _device_shared_memory_optin(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+
+
 # Common fixed C=128/H=4 settings from the L40S sweep, independent of length.
 BIAS_CONFIG = dict(BLOCK_QK=128, num_warps=8, num_stages=2)
 ATTENTION_CONFIG = dict(BLOCK_M=256, BLOCK_K=128, num_warps=8, num_stages=2)
+# Fits within the 99 KiB opt-in shared memory limit on sm_86/sm_89 (e.g. A6000, A4000).
+ATTENTION_CONFIG_LOW_SRAM = dict(BLOCK_M=64, BLOCK_K=32, num_warps=4, num_stages=2)
 _DEFAULT_BIAS_CONFIG = dict(BLOCK_QK=128, num_warps=4, num_stages=2)
 _DEFAULT_ATTENTION_CONFIG = dict(BLOCK_M=64, BLOCK_K=32, num_warps=4, num_stages=2)

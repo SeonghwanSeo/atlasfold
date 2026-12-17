@@ -1,23 +1,25 @@
+import functools
 import math
 
 import einops
 import torch
 import torch.nn as nn
 
-try:
-    from cuequivariance_torch.primitives.triangle import (
-        triangle_attention as _cueq_triangle_attention,
-    )
-    from cuequivariance_torch.primitives.triangle import (
-        triangle_multiplicative_update as _cueq_triangle_multiplicative_update,
-    )
-except ImportError:
-    _cueq_triangle_attention = None
-    _cueq_triangle_multiplicative_update = None
-
 from .linear import LinearNoBias
 from .normalization import LayerNorm
 from .triton_triangle import triton_triangle
+
+
+@functools.lru_cache(maxsize=1)
+def _load_cueq():
+    try:
+        from cuequivariance_torch.primitives.triangle import (
+            triangle_attention,
+            triangle_multiplicative_update,
+        )
+    except ImportError:
+        return None, None
+    return triangle_attention, triangle_multiplicative_update
 
 
 @torch.compiler.disable
@@ -34,13 +36,14 @@ def cueq_tri_mul_outgoing(
     g_out_weight: torch.Tensor,
     eps: float,
 ):
-    if _cueq_triangle_multiplicative_update is None:
+    _, tri_mul = _load_cueq()
+    if tri_mul is None:
         raise ImportError(
             "cuequivariance_torch is not installed. "
             "Please install cuequivariance_torch to use the kernel implementation."
         )
     original_shape = z.shape
-    return _cueq_triangle_multiplicative_update(
+    return tri_mul(
         z.view(-1, *original_shape[-3:]),
         direction="outgoing",
         mask=mask.view(-1, *mask.shape[-2:]),
@@ -70,13 +73,14 @@ def cueq_tri_mul_incoming(
     g_out_weight: torch.Tensor,
     eps: float,
 ):
-    if _cueq_triangle_multiplicative_update is None:
+    _, tri_mul = _load_cueq()
+    if tri_mul is None:
         raise ImportError(
             "cuequivariance_torch is not installed. "
             "Please install cuequivariance_torch to use the kernel implementation."
         )
     original_shape = z.shape
-    return _cueq_triangle_multiplicative_update(
+    return tri_mul(
         z.view(-1, *original_shape[-3:]),
         direction="incoming",
         mask=mask.view(-1, *mask.shape[-2:]),
@@ -101,13 +105,14 @@ def cueq_tri_attn(
     mask: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    if _cueq_triangle_attention is None:
+    tri_attn, _ = _load_cueq()
+    if tri_attn is None:
         raise ImportError(
             "cuequivariance_torch is not installed. "
             "Please install cuequivariance_torch to use the kernel implementation."
         )
     original_shape = q.shape
-    return _cueq_triangle_attention(  # type: ignore
+    return tri_attn(  # type: ignore
         q.view(-1, *q.shape[-4:]),
         k.view(-1, *k.shape[-4:]),
         v.view(-1, *v.shape[-4:]),
@@ -166,10 +171,7 @@ class TriangleMultiplicationOutgoing(nn.Module):
         if kernel_backend == "triton":
             return triton_triangle(self, z, mask, direction="outgoing")
 
-        if (
-            kernel_backend == "cuequiv"
-            and _cueq_triangle_multiplicative_update is not None
-        ):
+        if kernel_backend == "cuequiv" and _load_cueq()[1] is not None:
             return cueq_tri_mul_outgoing(
                 z,
                 mask=mask,
@@ -256,10 +258,7 @@ class TriangleMultiplicationIncoming(nn.Module):
         if kernel_backend == "triton":
             return triton_triangle(self, z, mask, direction="incoming")
 
-        if (
-            kernel_backend == "cuequiv"
-            and _cueq_triangle_multiplicative_update is not None
-        ):
+        if kernel_backend == "cuequiv" and _load_cueq()[1] is not None:
             return cueq_tri_mul_incoming(
                 z,
                 mask=mask,
@@ -376,7 +375,7 @@ class TriangleAttentionStartingNode(nn.Module):
 
         # Line 5-6: Attention
         # (*, L, H, L, L)
-        if kernel_backend == "cuequiv" and _cueq_triangle_attention is not None:
+        if kernel_backend == "cuequiv" and _load_cueq()[0] is not None:
             out = cueq_tri_attn(
                 q,
                 k,
@@ -493,7 +492,7 @@ class TriangleAttentionEndingNode(nn.Module):
 
         # Line 5-6: Attention
         # (*, L, H, L, L)
-        if kernel_backend == "cuequiv" and _cueq_triangle_attention is not None:
+        if kernel_backend == "cuequiv" and _load_cueq()[0] is not None:
             out = cueq_tri_attn(
                 q,
                 k,
