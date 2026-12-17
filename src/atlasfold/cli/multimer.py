@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import sys
+from datetime import date
 from pathlib import Path
 from timeit import default_timer as timer
 
@@ -20,6 +21,7 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
     required = parser.add_argument_group("required arguments")
     inference = parser.add_argument_group("inference options")
     runtime = parser.add_argument_group("runtime and batching options")
+    templates = parser.add_argument_group("template search options")
     output = parser.add_argument_group("output options")
 
     required.add_argument(
@@ -40,11 +42,6 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Directory where predictions will be written.",
     )
 
-    inference.add_argument(
-        "--templates",
-        type=Path,
-        help="Optional JSON file mapping query chains to templates.",
-    )
     inference.add_argument(
         "--num-recycles",
         type=int,
@@ -158,7 +155,139 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Recompute targets even when outputs already exist.",
     )
+
+    template_source = templates.add_mutually_exclusive_group()
+    template_source.add_argument(
+        "--use-template",
+        action="store_true",
+        help="Search PDB templates from input FASTA sequences.",
+    )
+    template_source.add_argument(
+        "--msa",
+        type=Path,
+        help="JSON mapping FASTA targets and chains to single-chain A3M files.",
+    )
+    template_source.add_argument(
+        "--templates",
+        type=Path,
+        help="Optional JSON file mapping query chains to templates.",
+    )
+    templates.add_argument(
+        "--template-dir",
+        type=Path,
+        help="Local template mmCIF directory.",
+    )
+    templates.add_argument(
+        "--pdb-seqres",
+        type=Path,
+        help="PDB protein SEQRES FASTA for template search.",
+    )
+    templates.add_argument(
+        "--template-root-dir",
+        type=Path,
+        default=Path.home() / ".cache" / "atlasfold",
+        help="Template database and mmCIF cache root (default ~/.cache/atlasfold/).",
+    )
+    templates.add_argument(
+        "--max-template-date",
+        type=date.fromisoformat,
+        default=date(2021, 9, 30),
+        help="Latest initial release date for automatic templates (default 2021-09-30).",
+    )
+    templates.add_argument(
+        "--template-search-cpus",
+        type=int,
+        default=8,
+        help="CPU threads for template search (default %(default)s).",
+    )
+
     return parser
+
+
+def _prepare_templates(args: argparse.Namespace, inputs) -> None:
+    """Validate against all FASTA names and assign templates only to pending targets."""
+    auto_search = args.use_template or args.msa is not None
+    if not auto_search and (args.template_dir or args.pdb_seqres):
+        raise ValueError(
+            "--template-dir and --pdb-seqres require --use-template or --msa."
+        )
+
+    if args.templates:
+        from atlasfold.data.template_input import load_template_json
+
+        data = load_template_json(args.templates)
+    elif args.msa:
+        from atlasfold.data.template_search import load_msa_json
+
+        data = load_msa_json(args.msa)
+    else:
+        data = {}
+
+    unknown = data.keys() - {item.name for item in inputs}
+    if unknown:
+        manifest = args.templates or args.msa
+        raise ValueError(f"Unknown FASTA targets in {manifest}: {sorted(unknown)}")
+    if not auto_search and not args.templates:
+        return
+    pending = [
+        (index, item)
+        for index, item in enumerate(inputs)
+        if args.overwrite or not (Path(args.out_dir) / item.name / "done.txt").exists()
+    ]
+    if not pending:
+        return
+    if args.templates:
+        from atlasfold.data.template_input import resolve_templates
+
+        for index, item in pending:
+            if (templates := data.get(item.name)) is not None:
+                resolved = resolve_templates(item.name, item.chains, templates)
+                inputs[index] = item._replace(templates=resolved)
+        return
+
+    from atlasfold.common import protein
+    from atlasfold.data.template_search import TemplateSearch
+
+    search = TemplateSearch(
+        template_dir=args.template_dir,
+        pdb_seqres=args.pdb_seqres,
+        root_dir=args.template_root_dir,
+        cache_dir=args.cache_dir,
+        max_template_date=args.max_template_date,
+        cpus=args.template_search_cpus,
+    )
+    logger = logging.getLogger("atlasfold.multimer")
+    total = len(pending)
+    for step, (index, item) in enumerate(pending, start=1):
+        start = timer()
+        ids = protein._default_chain_ids(len(item.chains))
+        msa = data.get(item.name, {}) if args.msa else None
+        if msa is not None and (unknown := set(msa) - set(ids)):
+            raise ValueError(f"{item.name}: unknown MSA chains {sorted(unknown)}.")
+        by_chain = {}
+        for chain, sequence in zip(ids, item.chains, strict=True):
+            if msa is not None and chain not in msa:
+                continue
+            hits = search.search(sequence, msa[chain] if msa is not None else None)
+            if hits:
+                by_chain[chain] = hits
+        inputs[index] = item._replace(templates=by_chain)
+        parts = [
+            f"{chain}=["
+            + ", ".join(
+                f"{Path(h.path).name.partition('.')[0]}_{h.chain_id}" for h in hits
+            )
+            + "]"
+            for chain, hits in by_chain.items()
+        ]
+        logger.info(
+            "Template search [%d/%d] %s: %s (%.2fs)",
+            step,
+            total,
+            item.name,
+            ", ".join(parts) if parts else "none",
+            timer() - start,
+        )
 
 
 def run(args: argparse.Namespace, inputs=None) -> None:
@@ -189,7 +318,7 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     import torch
 
     from atlasfold.data.fasta import read_fasta
-    from atlasfold.data.template_input import load_template_json, validate_templates
+    from atlasfold.data.template_input import validate_templates
     from atlasfold.model import AtlasFold_Multimer, SamplingConfig
     from atlasfold.pretrained import load_model as load_pretrained_model
     from atlasfold.runner_multimer import (
@@ -252,16 +381,7 @@ def run(args: argparse.Namespace, inputs=None) -> None:
                 f"Duplicates: {sorted(set(duplicates))}"
             )
 
-        if args.templates is not None:
-            templates = load_template_json(args.templates)
-            unknown = set(templates) - seen
-            if unknown:
-                raise ValueError(
-                    f"Unknown FASTA targets in {args.templates}: {sorted(unknown)}"
-                )
-            inputs = [
-                item._replace(templates=templates.get(item.name)) for item in inputs
-            ]
+        _prepare_templates(args, inputs)
         return inputs
 
     def load_model(

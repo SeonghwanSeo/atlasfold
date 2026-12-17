@@ -16,21 +16,31 @@ import numpy as np
 
 from atlasfold.common import protein, residue_constants, templates
 
-logger = logging.getLogger("atlasfold.multimer")
+logger = logging.getLogger("atlasfold.template")
 
 
 @dataclasses.dataclass(frozen=True)
 class TemplateInput:
-    """One structure and an explicit, zero-based query-to-polymer mapping."""
+    """One structure with an optional zero-based query-to-polymer mapping."""
 
     path: str | Path
-    query_indices: Sequence[int]
-    template_indices: Sequence[int]
+    query_indices: Sequence[int] | None = None
+    template_indices: Sequence[int] | None = None
+    # Author chain ID in a multi-chain mmCIF entry.
+    chain_id: str | None = None
 
     def __post_init__(self) -> None:
         suffixes = (".cif", ".mmcif", ".cif.gz", ".mmcif.gz")
         if not str(self.path).lower().endswith(suffixes):
             raise ValueError("Expected an mmCIF template (.cif or .mmcif).")
+        if self.chain_id is not None and (
+            not isinstance(self.chain_id, str) or not self.chain_id.strip()
+        ):
+            raise ValueError("Expected a nonempty template chain_id.")
+        if self.query_indices is None and self.template_indices is None:
+            return
+        if self.query_indices is None or self.template_indices is None:
+            raise ValueError("Supply query_indices and template_indices together.")
         if len(self.query_indices) != len(self.template_indices):
             raise ValueError("Query and template index lists must have equal length.")
         for indices in (self.query_indices, self.template_indices):
@@ -44,9 +54,11 @@ class TemplateInput:
     @classmethod
     def from_json(cls, hit: dict, directory: Path) -> TemplateInput:
         """Resolve one mmCIF path relative to the JSON manifest."""
-        if set(hit) != {"path", "query_indices", "template_indices"}:
-            raise ValueError("Expected exactly path, query_indices and template_indices.")
-        return cls(directory / hit["path"], hit["query_indices"], hit["template_indices"])
+        if not isinstance(hit, dict) or "path" not in hit:
+            raise ValueError("Expected an mmCIF path.")
+        fields = hit.copy()
+        fields["path"] = directory / hit["path"]
+        return cls(**fields)
 
 
 ChainTemplates: TypeAlias = Mapping[str, Sequence[TemplateInput]]
@@ -88,15 +100,25 @@ def load_template_json(path: Path) -> dict[str, ChainTemplates]:
     return targets
 
 
-def _read_chain(path: Path) -> protein.Protein:
-    """Read one protein chain with its full polymer sequence from mmCIF."""
-    structure = gemmi.make_structure_from_block(gemmi.cif.read(str(path)).sole_block())
+def _parse_structure(block: gemmi.cif.Block) -> gemmi.Structure:
+    structure = gemmi.make_structure_from_block(block)
     if not structure:
-        raise ValueError(f"No models in template {path}.")
+        raise ValueError("No models in template.")
     structure.remove_alternative_conformations()
     structure.setup_entities()
+    return structure
+
+
+def _read_chain(
+    path: Path, chain_id: str | None = None, *, structure: gemmi.Structure | None = None
+) -> protein.Protein:
+    """Select one protein by its author chain ID in the first model."""
+    if structure is None:
+        structure = _parse_structure(gemmi.cif.read(str(path)).sole_block())
     chains = []
     for chain in structure[0]:
+        if chain_id is not None and chain.name != chain_id:
+            continue
         for residues in chain.subchains():
             entity = structure.get_entity_of(residues)
             if entity and entity.polymer_type in (
@@ -104,10 +126,20 @@ def _read_chain(path: Path) -> protein.Protein:
                 gemmi.PolymerType.PeptideD,
             ):
                 chains.append((chain.name, residues, entity))
+    if not chains:
+        raise ValueError(f"No matching protein chain in {path} (chain_id={chain_id!r}).")
     if len(chains) != 1:
-        raise ValueError(f"Template {path} must contain exactly one protein chain.")
+        raise ValueError(
+            f"Expected exactly one protein chain in {path}. "
+            "Specify the template author chain_id."
+        )
+    return _chain_to_protein(path, *chains[0])
 
-    chain_id, residues, entity = chains[0]
+
+def _chain_to_protein(
+    path: Path, chain_id: str, residues: gemmi.ResidueSpan, entity: gemmi.Entity
+) -> protein.Protein:
+    """Keep the full polymer sequence, including unresolved positions."""
     if not entity.full_sequence:
         raise ValueError("Missing mmCIF polymer sequence (_entity_poly_seq).")
     sequence = residue_constants.convert_full_sequence_to_sequence(
@@ -129,9 +161,109 @@ def _read_chain(path: Path) -> protein.Protein:
     return result
 
 
+def _alignment_indices(alignment) -> tuple[list[int], list[int]]:
+    """Walk a local HMMER alignment, accounting for both insertions and deletions."""
+    q = alignment.hmm_from - 1
+    t = alignment.target_from - 1
+    query_indices, template_indices = [], []
+    for model, target in zip(
+        alignment.hmm_sequence, alignment.target_sequence, strict=True
+    ):
+        if model != "." and target != "-":
+            query_indices.append(q)
+            template_indices.append(t)
+        q += model != "."
+        t += target != "-"
+    return query_indices, template_indices
+
+
+def align_template(query: str, target: str) -> tuple[list[int], list[int]]:
+    """Align one supplied polymer locally without searching the PDB database."""
+    # A unique exact match also covers short peptides below phmmer's thresholds.
+    for longer, shorter in ((query, target), (target, query)):
+        start = longer.find(shorter)
+        if start >= 0 and start == longer.rfind(shorter):
+            positions = list(range(len(shorter)))
+            offset = list(range(start, start + len(shorter)))
+            return (offset, positions) if longer == query else (positions, offset)
+
+    try:
+        from pyhmmer import easel, plan7
+    except ImportError as exc:
+        raise ImportError(
+            "Install 'pyhmmer>=0.12' to align templates or supply both index lists."
+        ) from exc
+
+    alphabet = easel.Alphabet.amino()
+    q = easel.TextSequence(name="query", sequence=query).digitize(alphabet)
+    t = easel.TextSequence(name="template", sequence=target).digitize(alphabet)
+    hits = plan7.Pipeline(alphabet).search_seq(
+        q, easel.DigitalSequenceBlock(alphabet, [t])
+    )
+    if (
+        not hits
+        or not hits[0].included
+        or hits[0].best_domain is None
+        or not hits[0].best_domain.included
+    ):
+        raise ValueError(
+            "No significant phmmer alignment. Check the chain or supply "
+            "query_indices and template_indices explicitly."
+        )
+    return _alignment_indices(hits[0].best_domain.alignment)
+
+
+def _normalize_sequence(sequence: str) -> str:
+    sequence = "".join(sequence.split()).upper()
+    return "".join(
+        aa if aa in residue_constants.restype_orders else "X" for aa in sequence
+    )
+
+
+def resolve_templates(
+    name: str,
+    chains: Sequence[str],
+    inputs: ChainTemplates,
+) -> dict[str, list[TemplateInput]]:
+    """Validate and align any templates missing explicit residue indices."""
+    validate_templates(name, len(chains), inputs)
+    sequences = {
+        chain: _normalize_sequence(seq)
+        for chain, seq in zip(
+            protein._default_chain_ids(len(chains)), chains, strict=True
+        )
+    }
+    cache: dict[tuple[Path, str | None], protein.Protein] = {}
+    resolved: dict[str, list[TemplateInput]] = {}
+    for chain, hits in inputs.items():
+        chain_hits: list[TemplateInput] = []
+        for slot, spec in enumerate(hits):
+            if spec.query_indices is None:
+                key = (Path(spec.path), spec.chain_id)
+                try:
+                    if key not in cache:
+                        cache[key] = _read_chain(*key)
+                    qi, ti = align_template(sequences[chain], cache[key].sequence)
+                    spec = dataclasses.replace(
+                        spec, query_indices=qi, template_indices=ti
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    raise ValueError(
+                        f"{name} chain {chain}, template {slot + 1} "
+                        f"({spec.path}): {exc}"
+                    ) from exc
+            chain_hits.append(spec)
+        resolved[chain] = chain_hits
+    return resolved
+
+
 def _featurize_hit(
     query: str, spec: TemplateInput, template: protein.Protein, slot: int
 ) -> dict[str, np.ndarray]:
+    if spec.query_indices is None or spec.template_indices is None:
+        raise ValueError(
+            "Template alignment indices are missing; call resolve_templates() first."
+        )
     # Only the existing training featurizer uses 1-based indices.
     if spec.query_indices[-1] >= len(query) or spec.template_indices[-1] >= len(template):
         raise ValueError(
@@ -173,10 +305,10 @@ def featurize_templates(
     for chain in complex_input.chains:
         hits = []
         for slot, spec in enumerate(inputs.get(chain.name, ())):
-            key = Path(spec.path)
+            key = (Path(spec.path), spec.chain_id)
             try:
                 if key not in cache:
-                    cache[key] = _read_chain(key)
+                    cache[key] = _read_chain(*key)
                 template = cache[key]
                 hit = _featurize_hit(chain.sequence, spec, template, slot)
             except (ValueError, RuntimeError) as exc:

@@ -12,7 +12,7 @@ from atlasfold.common import featurize, protein, residue_constants
 from atlasfold.data.template_input import (
     ChainTemplates,
     featurize_templates,
-    validate_templates,
+    resolve_templates,
 )
 from atlasfold.data.template_input import TemplateInput as TemplateInput
 from atlasfold.model import AtlasFold_Multimer, SamplingConfig
@@ -391,9 +391,12 @@ class MultimerFoldingRunner:
             ]
             if any(len(chain) == 0 for chain in chains):
                 raise ValueError(f"Input ({item.name}) has an empty chain.")
-            if item.templates is not None:
-                validate_templates(item.name, len(chains), item.templates)
-            normalized.append(item._replace(chains=chains))
+            templates = (
+                resolve_templates(item.name, chains, item.templates)
+                if item.templates is not None
+                else None
+            )
+            normalized.append(item._replace(chains=chains, templates=templates))
         return normalized
 
     @classmethod

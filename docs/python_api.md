@@ -101,20 +101,37 @@ Colon-delimited chains are supported only by the FASTA input used by the multime
 
 ### Multimer templates
 
-Pass [templates](inference.md#multimer-templates) by query chain ID to `fold()`.
+With the optional `template` extra installed, you can search for templates per chain from sequences or A3M files before calling the runner:
+
+```python
+from atlasfold.data.template_search import TemplateSearch
+
+chains = ["MKTAYIAKQRQISFVKSHFS", "GGHVDHGKSTTTGHLIYK"]
+search = TemplateSearch()
+templates = {
+    "A": search.search(chains[0]),
+    "B": search.search(chains[1]),
+}
+result = runner.fold("complex_a", chains, templates=templates)
+```
+
+To search with an A3M file, pass `msa="a.a3m"` to `search.search(sequence, msa="a.a3m")`.
+Reuse the `TemplateSearch` instance across chains and targets to share the loaded database and cached results.
+See [Multimer templates](inference.md#multimer-templates) for A3M requirements and offline database options.
+
+You can also pass local mmCIF files directly with `TemplateInput`:
 
 ```python
 from atlasfold.runner_multimer import TemplateInput
 
 chains = ["MKTAYIAKQRQISFVKSHFS", "GGHVDHGKSTTTGHLIYK"]
-template = TemplateInput(
-    path="reference.cif",
-    query_indices=[0, 1, 3],
-    template_indices=[2, 3, 4],
-)
+template = TemplateInput(path="reference.cif")
 templates = {"A": [template]}
 result = runner.fold("complex_a", chains, templates=templates)
 ```
+
+Omit `query_indices` and `template_indices` for automatic alignment, or provide both to specify the zero-based residue mapping explicitly.
+For multi-chain mmCIF files, pass the template author chain ID as `chain_id`.
 
 ## Inputs
 
