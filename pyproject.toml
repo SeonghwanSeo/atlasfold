@@ -39,6 +39,7 @@ fold = [
   "omegaconf",
   "numba", # for SASA computation
 ]
+template = ["pyhmmer>=0.12"] # For template search
 train = [
   "msgpack",
   "lightning", # for training loop
