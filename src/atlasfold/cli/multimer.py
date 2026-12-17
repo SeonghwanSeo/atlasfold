@@ -156,18 +156,17 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Recompute targets even when outputs already exist.",
     )
 
-    template_source = templates.add_mutually_exclusive_group()
-    template_source.add_argument(
-        "--use-template",
+    templates.add_argument(
+        "--template-search",
         action="store_true",
         help="Search PDB templates from input FASTA sequences.",
     )
-    template_source.add_argument(
+    templates.add_argument(
         "--msa",
         type=Path,
         help="JSON mapping FASTA targets and chains to single-chain A3M files.",
     )
-    template_source.add_argument(
+    templates.add_argument(
         "--templates",
         type=Path,
         help="Optional JSON file mapping query chains to templates.",
@@ -206,28 +205,24 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 def _prepare_templates(args: argparse.Namespace, inputs) -> None:
     """Validate against all FASTA names and assign templates only to pending targets."""
-    auto_search = args.use_template or args.msa is not None
-    if not auto_search and (args.template_dir or args.pdb_seqres):
-        raise ValueError(
-            "--template-dir and --pdb-seqres require --use-template or --msa."
-        )
-
     if args.templates:
         from atlasfold.data.template_input import load_template_json
 
-        data = load_template_json(args.templates)
-    elif args.msa:
+        template_data = load_template_json(args.templates)
+    else:
+        template_data = {}
+    if args.msa:
         from atlasfold.data.template_search import load_msa_json
 
-        data = load_msa_json(args.msa)
+        msa_data = load_msa_json(args.msa)
     else:
-        data = {}
+        msa_data = {}
 
-    unknown = data.keys() - {item.name for item in inputs}
-    if unknown:
-        manifest = args.templates or args.msa
-        raise ValueError(f"Unknown FASTA targets in {manifest}: {sorted(unknown)}")
-    if not auto_search and not args.templates:
+    known_targets = {item.name for item in inputs}
+    for manifest, data in ((args.templates, template_data), (args.msa, msa_data)):
+        if manifest and (unknown := data.keys() - known_targets):
+            raise ValueError(f"Unknown FASTA targets in {manifest}: {sorted(unknown)}")
+    if not (args.template_search or args.msa or args.templates):
         return
     pending = [
         (index, item)
@@ -236,58 +231,76 @@ def _prepare_templates(args: argparse.Namespace, inputs) -> None:
     ]
     if not pending:
         return
-    if args.templates:
-        from atlasfold.data.template_input import resolve_templates
-
-        for index, item in pending:
-            if (templates := data.get(item.name)) is not None:
-                resolved = resolve_templates(item.name, item.chains, templates)
-                inputs[index] = item._replace(templates=resolved)
-        return
 
     from atlasfold.common import protein
-    from atlasfold.data.template_search import TemplateSearch
 
-    search = TemplateSearch(
-        template_dir=args.template_dir,
-        pdb_seqres=args.pdb_seqres,
-        root_dir=args.template_root_dir,
-        cache_dir=args.cache_dir,
-        max_template_date=args.max_template_date,
-        cpus=args.template_search_cpus,
-    )
+    search = None
     logger = logging.getLogger("atlasfold.multimer")
     total = len(pending)
     for step, (index, item) in enumerate(pending, start=1):
-        start = timer()
         ids = protein._default_chain_ids(len(item.chains))
-        msa = data.get(item.name, {}) if args.msa else None
-        if msa is not None and (unknown := set(msa) - set(ids)):
+        explicit_specs = template_data.get(item.name, {})
+        msa_specs = msa_data.get(item.name, {})
+        if unknown := set(msa_specs) - set(ids):
             raise ValueError(f"{item.name}: unknown MSA chains {sorted(unknown)}.")
+
         by_chain = {}
+        if explicit_specs:
+            from atlasfold.data.template_input import resolve_templates
+
+            resolved = resolve_templates(item.name, item.chains, explicit_specs)
+            for chain, hits in resolved.items():
+                if hits:
+                    by_chain[chain] = hits
+
+        start = timer()
+        searched = False
         for chain, sequence in zip(ids, item.chains, strict=True):
-            if msa is not None and chain not in msa:
+            if chain in explicit_specs:
                 continue
-            hits = search.search(sequence, msa[chain] if msa is not None else None)
+            if chain in msa_specs:
+                msa = msa_specs[chain]
+            elif args.template_search:
+                msa = None
+            else:
+                continue
+            if search is None:
+                from atlasfold.data.template_search import TemplateSearch
+
+                search = TemplateSearch(
+                    template_dir=args.template_dir,
+                    pdb_seqres=args.pdb_seqres,
+                    root_dir=args.template_root_dir,
+                    cache_dir=args.cache_dir,
+                    max_template_date=args.max_template_date,
+                    cpus=args.template_search_cpus,
+                )
+            searched = True
+            hits = search.search(sequence, msa)
             if hits:
                 by_chain[chain] = hits
-        inputs[index] = item._replace(templates=by_chain)
-        parts = [
-            f"{chain}=["
-            + ", ".join(
-                f"{Path(h.path).name.partition('.')[0]}_{h.chain_id}" for h in hits
+
+        if by_chain:
+            inputs[index] = item._replace(templates=by_chain)
+        if searched:
+            parts = [
+                f"{chain}=["
+                + ", ".join(
+                    f"{Path(h.path).name.partition('.')[0]}"
+                    + (f"_{h.chain_id}" if h.chain_id else "")
+                    for h in hits
+                )
+                + "]"
+                for chain, hits in by_chain.items()
+            ]
+            logger.info(
+                "Template search [%d/%d] %s: %s (%.2fs)",
+                step,
+                total,
+                item.name,
+                ", ".join(parts) if parts else "none",
+                timer() - start,
             )
-            + "]"
-            for chain, hits in by_chain.items()
-        ]
-        logger.info(
-            "Template search [%d/%d] %s: %s (%.2fs)",
-            step,
-            total,
-            item.name,
-            ", ".join(parts) if parts else "none",
-            timer() - start,
-        )
 
 
 def run(args: argparse.Namespace, inputs=None) -> None:

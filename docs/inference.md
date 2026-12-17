@@ -56,9 +56,9 @@ Measured GPU memory and runtime across sequence lengths are available in the [pe
 ### Multimer templates
 
 AtlasFold-M runs without templates by default.
-Templates can be searched automatically from input sequences (`--use-template`), searched from per-chain MSAs (`--msa`), or provided explicitly (`--templates`).
-These three options are mutually exclusive.
-Each chain supports up to two templates.
+Templates can be provided explicitly (`--templates`), searched from per-chain MSAs (`--msa`), or searched automatically from input sequences (`--template-search`).
+These options can be combined and are applied per chain in that precedence order (`--templates`, then `--msa`, then `--template-search`).
+Each chain uses up to two templates; if more than two are supplied for a chain, only the first two are used.
 
 #### Automatic template search
 
@@ -70,7 +70,7 @@ pip install -e ".[fold,template]"
 
 ```bash
 # Search templates from input sequences
-atlasfold multimer -i multimers.fasta -o predictions/search --use-template
+atlasfold multimer -i multimers.fasta -o predictions/search --template-search
 
 # Search templates from per-chain A3M alignments
 atlasfold multimer -i multimers.fasta -o predictions/msa --msa msa.json
@@ -87,7 +87,7 @@ Paths can be absolute or relative to the JSON file.
 ```
 
 The first sequence in each A3M file must match its corresponding FASTA chain.
-Only listed chains are searched, and MSAs are used only for template search.
+Without `--template-search`, only listed chains are searched, and MSAs are used only for template search.
 
 By default, AtlasFold downloads the PDB SEQRES database and candidate mmCIF structures under `~/.cache/atlasfold/` (configurable with `--template-root-dir`) and filters templates by `--max-template-date` (default `2021-09-30`).
 
@@ -95,10 +95,10 @@ For offline search, pass a local database directory with `--template-dir`:
 
 ```bash
 # AlphaFold 3 database layout (contains pdb_seqres_2022_09_28.fasta and mmcif_files/)
-atlasfold multimer -i multimers.fasta -o predictions/search --use-template --template-dir /data/af3
+atlasfold multimer -i multimers.fasta -o predictions/search --template-search --template-dir /data/af3
 
 # Separate mmCIF directory and SEQRES FASTA
-atlasfold multimer -i multimers.fasta -o predictions/search --use-template --template-dir /data/mmcif --pdb-seqres /data/pdb_seqres.fasta
+atlasfold multimer -i multimers.fasta -o predictions/search --template-search --template-dir /data/mmcif --pdb-seqres /data/pdb_seqres.fasta
 ```
 
 #### Explicit templates
@@ -124,6 +124,7 @@ Target names correspond to the first word of each FASTA header, and chain IDs fo
   Required when the file contains multiple protein chains; can be omitted for single-chain files.
 - `query_indices`, `template_indices`: Optional zero-based residue index lists mapping the query sequence to the template sequence.
   Omit both for automatic alignment (requires the `template` extra), or provide both as strictly increasing lists of equal length.
+Set a chain's template list to `[]` to disable `--msa` and `--template-search` for that chain.
 
 ## Multi-GPU inference
 
@@ -175,7 +176,7 @@ The following template options apply only to `atlasfold multimer`:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--use-template` | Off | [Search for templates](#automatic-template-search) from input sequences. |
+| `--template-search` | Off | [Search for templates](#automatic-template-search) from input sequences. |
 | `--msa` | None | JSON file mapping targets and chains to per-chain A3M files for template search. |
 | `--templates` | None | JSON file assigning [explicit templates](#explicit-templates) to targets and chains. |
 | `--template-dir` | None | Local mmCIF directory or AlphaFold 3 database directory for offline template search. |

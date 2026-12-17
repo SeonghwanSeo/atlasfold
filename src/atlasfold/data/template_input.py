@@ -79,8 +79,6 @@ def validate_templates(name: str, num_chains: int, inputs: ChainTemplates) -> No
             raise ValueError(
                 f"{context}: unknown query chain. Expected one of {chain_ids}."
             )
-        if len(hits) > templates.MAX_TEMPLATES:
-            raise ValueError(f"{context}: at most {templates.MAX_TEMPLATES} templates.")
         for hit in hits:
             if not Path(hit.path).is_file():
                 raise FileNotFoundError(f"{context}: missing template file {hit.path}.")
@@ -242,8 +240,16 @@ def resolve_templates(
     cache: dict[tuple[Path, str | None], protein.Protein] = {}
     resolved: dict[str, list[TemplateInput]] = {}
     for chain, hits in inputs.items():
+        if len(hits) > templates.MAX_TEMPLATES:
+            logger.warning(
+                "%s chain %s: using first %d of %d templates.",
+                name,
+                chain,
+                templates.MAX_TEMPLATES,
+                len(hits),
+            )
         chain_hits: list[TemplateInput] = []
-        for slot, spec in enumerate(hits):
+        for slot, spec in enumerate(hits[: templates.MAX_TEMPLATES]):
             if spec.query_indices is None:
                 key = (Path(spec.path), spec.chain_id)
                 try:
@@ -315,7 +321,7 @@ def featurize_templates(
     cache = {}
     for chain in complex_input.chains:
         hits = []
-        for slot, spec in enumerate(inputs.get(chain.name, ())):
+        for slot, spec in enumerate(inputs.get(chain.name, ())[:num_templates]):
             key = (Path(spec.path), spec.chain_id)
             try:
                 if key not in cache:

@@ -76,7 +76,7 @@ atlasfold multimer --input-fasta multimer.fasta --out-dir predictions/multimer/
 Both commands default to `--seeds 1 --num-samples 5`.
 Use `--seeds 1 2 3` to run three seeds; with five diffusion samples per seed, this produces 15 structures per target.
 
-AtlasFold-M supports templates, which can be provided explicitly (`--templates`) or searched from sequence (`--use-template`) or MSA (`--msa`).
+AtlasFold-M supports templates, which can be provided explicitly (`--templates`) or searched from sequence (`--template-search`) or MSA (`--msa`).
 See the [inference guide](docs/inference.md#multimer-templates) and [Python API](docs/python_api.md#multimer-templates).
 
 The repository entry point provides the same interface:
