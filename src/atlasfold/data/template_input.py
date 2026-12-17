@@ -28,6 +28,9 @@ class TemplateInput:
     template_indices: Sequence[int] | None = None
     # Author chain ID in a multi-chain mmCIF entry.
     chain_id: str | None = None
+    _warn_mismatch: bool = dataclasses.field(
+        default=True, repr=False, compare=False, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         suffixes = (".cif", ".mmcif", ".cif.gz", ".mmcif.gz")
@@ -56,6 +59,9 @@ class TemplateInput:
         """Resolve one mmCIF path relative to the JSON manifest."""
         if not isinstance(hit, dict) or "path" not in hit:
             raise ValueError("Expected an mmCIF path.")
+        allowed = {"path", "query_indices", "template_indices", "chain_id"}
+        if unknown := set(hit) - allowed:
+            raise TypeError(f"Unexpected template fields: {sorted(unknown)}")
         fields = hit.copy()
         fields["path"] = directory / hit["path"]
         return cls(**fields)
@@ -245,12 +251,14 @@ def resolve_templates(
                         cache[key] = _read_chain(*key)
                     qi, ti = align_template(sequences[chain], cache[key].sequence)
                     spec = dataclasses.replace(
-                        spec, query_indices=qi, template_indices=ti
+                        spec,
+                        query_indices=qi,
+                        template_indices=ti,
+                        _warn_mismatch=False,
                     )
                 except (ValueError, RuntimeError) as exc:
                     raise ValueError(
-                        f"{name} chain {chain}, template {slot + 1} "
-                        f"({spec.path}): {exc}"
+                        f"{name} chain {chain}, template {slot + 1} ({spec.path}): {exc}"
                     ) from exc
             chain_hits.append(spec)
         resolved[chain] = chain_hits
@@ -275,13 +283,16 @@ def _featurize_hit(
         np.asarray(spec.query_indices, dtype=np.int64) + 1,
         np.asarray(spec.template_indices, dtype=np.int64) + 1,
     )
-    mismatch, _, count = templates.template_sequence_mismatch_stats(query, template, hit)
-    if mismatch >= 0.5:
-        warnings.warn(
-            f"{hit.template_id}: {mismatch:.1%} of {count} aligned residues differ "
-            "from the query. Check the chain and alignment.",
-            stacklevel=3,
+    if spec._warn_mismatch:
+        mismatch, _, count = templates.template_sequence_mismatch_stats(
+            query, template, hit
         )
+        if mismatch >= 0.5:
+            warnings.warn(
+                f"{hit.template_id}: {mismatch:.1%} of {count} aligned residues differ "
+                "from the query. Check the chain and alignment.",
+                stacklevel=3,
+            )
     features = templates.featurize_aligned_template(template, hit, len(query))
     if not (
         features["template.pseudo_beta_mask"].any()

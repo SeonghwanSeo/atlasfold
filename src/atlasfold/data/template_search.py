@@ -120,9 +120,12 @@ def _aligned_domains(query: str, hits):
     for hit in hits:
         if not hit.included:
             continue
-        for domain in hit.domains:
-            if not domain.included:
-                continue
+        domains = sorted(
+            (d for d in hit.domains if d.included),
+            key=lambda d: getattr(d, "score", 0.0),
+            reverse=True,
+        )
+        for domain in domains:
             aln = domain.alignment
             # Insertions count towards hit length, but not query coverage.
             match = aln.target_sequence.upper().replace("-", "")
@@ -175,44 +178,65 @@ def _has_usable_coordinates(template: protein.Protein, indices: list[int]) -> bo
     return bool(beta_mask.any())
 
 
-def _filter_hits(query: str, hits, load_entry) -> list[TemplateInput]:
+def _filter_hits(
+    query: str,
+    hits,
+    load_entry,
+    target_groups: dict[str, list[str]] | None = None,
+) -> list[TemplateInput]:
     selected = []
     seen = set()
+    seen_hits = set()
     for hit, start, match, qi, ti in _aligned_domains(query, hits):
-        entry, _, chain = hit.name.rpartition("_")
-        try:
-            result = load_entry(entry)
-            if result is None:
-                continue
-            path, structure = result
-            template = _read_chain(path, chain, structure=structure)
-            sequence = template.sequence
-            # Equal-length residue code differences do not change polymer indices.
-            if len(template) != hit.length and not sequence.startswith(match, start):
-                qi, ti = _realign(
-                    start, match, hit.length - len(template), sequence, qi, ti
-                )
-                if len(qi) / len(query) <= 0.1:
+        if hit.name in seen_hits:
+            continue
+        candidates = (
+            target_groups.get(hit.name, (hit.name,))
+            if target_groups is not None
+            else (hit.name,)
+        )
+        for name in candidates:
+            entry, _, chain = name.rpartition("_")
+            cand_qi, cand_ti = qi, ti
+            try:
+                result = load_entry(entry)
+                if result is None:
                     continue
-        except (
-            OSError,
-            HTTPException,
-            EOFError,
-            zlib.error,
-            ValueError,
-            RuntimeError,
-        ) as exc:
-            logger.warning("Skipping %s: %s", hit.name, exc)
-            continue
-        if not _has_usable_coordinates(template, ti):
-            continue
-        # Aligned positions and residues uniquely identify the projected sequence.
-        key = tuple((q, sequence[t]) for q, t in zip(qi, ti, strict=True))
-        if key in seen:
-            continue
-        seen.add(key)
-        selected.append(TemplateInput(path, qi, ti, chain))
-        logger.debug("Selected %s (%d residues, E=%.2g)", hit.name, len(qi), hit.evalue)
+                path, structure = result
+                template = _read_chain(path, chain, structure=structure)
+                sequence = template.sequence
+                # Equal-length residue code differences do not change polymer indices.
+                if len(template) != hit.length and not sequence.startswith(match, start):
+                    cand_qi, cand_ti = _realign(
+                        start, match, hit.length - len(template), sequence, qi, ti
+                    )
+                    if len(cand_qi) / len(query) <= 0.1:
+                        continue
+            except (
+                OSError,
+                HTTPException,
+                EOFError,
+                zlib.error,
+                ValueError,
+                RuntimeError,
+            ) as exc:
+                logger.warning("Skipping %s: %s", name, exc)
+                continue
+            if not _has_usable_coordinates(template, cand_ti):
+                continue
+            # Aligned positions and residues uniquely identify the projected sequence.
+            key = tuple((q, sequence[t]) for q, t in zip(cand_qi, cand_ti, strict=True))
+            if key in seen:
+                continue
+            seen.add(key)
+            seen_hits.add(hit.name)
+            selected.append(
+                TemplateInput(path, cand_qi, cand_ti, chain, _warn_mismatch=False)
+            )
+            logger.debug(
+                "Selected %s (%d residues, E=%.2g)", name, len(cand_qi), hit.evalue
+            )
+            break
         if len(selected) == templates.MAX_TEMPLATES:
             break
     return selected
@@ -247,6 +271,8 @@ class TemplateSearch:
             if (self.directory / "mmcif_files").is_dir():
                 self.directory /= "mmcif_files"
         self._targets = None
+        self._total_targets = 0
+        self._target_groups: dict[str, list[str]] = {}
         self._cache: dict[tuple[str, Path | None], list[TemplateInput]] = {}
         self._last_entry: tuple[str, tuple[Path, gemmi.Structure] | None] | None = None
 
@@ -287,7 +313,9 @@ class TemplateSearch:
                 if path is None
                 else self._search_msa(query, path)
             )
-            self._cache[key] = _filter_hits(query, hits, self._get_entry)
+            self._cache[key] = _filter_hits(
+                query, hits, self._get_entry, self._target_groups
+            )
         return list(self._cache[key])
 
     def _get_entry(self, entry: str) -> tuple[Path, gemmi.Structure] | None:
@@ -305,24 +333,40 @@ class TemplateSearch:
             with easel.SequenceFile(
                 str(fasta), "fasta", digital=True, alphabet=alphabet
             ) as sequences:
-                self._targets = sequences.read_block()
+                raw = sequences.read_block()
+            unique = easel.DigitalSequenceBlock(alphabet)
+            by_seq: dict[bytes, str] = {}
+            groups: dict[str, list[str]] = {}
+            for seq in raw:
+                key = bytes(seq.sequence)
+                rep = by_seq.get(key)
+                if rep is None:
+                    by_seq[key] = seq.name
+                    groups[seq.name] = [seq.name]
+                    unique.append(seq)
+                else:
+                    groups[rep].append(seq.name)
+            self._targets = unique
+            self._total_targets = len(raw)
+            self._target_groups = groups
+            logger.info(
+                "Loaded %d unique template sequences (from %d chains)",
+                len(unique),
+                len(raw),
+            )
         return self._targets
 
-    def _search_hmm(self, hmm, alphabet):
+    def _search_hmm(self, hmm, alphabet, **kwargs):
         from pyhmmer import hmmsearch
 
+        targets = self._load_targets(alphabet)
         (hits,) = hmmsearch(
             hmm,
-            self._load_targets(alphabet),
+            targets,
             cpus=self.cpus,
             parallel="targets",
-            F1=0.1,
-            F2=0.1,
-            F3=0.1,
-            E=100,
-            incE=100,
-            domE=100,
-            incdomE=100,
+            Z=self._total_targets or None,
+            **kwargs,
         )
         return hits
 
@@ -346,7 +390,17 @@ class TemplateSearch:
 
         alphabet = easel.Alphabet.amino()
         hmm = _profile(msa, query, alphabet)
-        return self._search_hmm(hmm, alphabet)
+        return self._search_hmm(
+            hmm,
+            alphabet,
+            F1=0.1,
+            F2=0.1,
+            F3=0.1,
+            E=100,
+            incE=100,
+            domE=100,
+            incdomE=100,
+        )
 
     def _load_entry(self, entry: str) -> tuple[Path, gemmi.Structure] | None:
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", entry):
