@@ -13,7 +13,7 @@ import numpy as np
 
 from atlasfold.common import protein, residue_constants
 
-MAX_TEMPLATES = 2
+MAX_TEMPLATES = 3
 N_ATOM = 0
 CA_ATOM = 1
 C_ATOM = 2
