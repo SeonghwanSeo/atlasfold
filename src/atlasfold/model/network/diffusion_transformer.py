@@ -82,6 +82,28 @@ class SingleConditioning(nn.Module):
             [Transition(channel_cond, expansion_factor=2) for _ in range(2)]
         )
 
+    def project_single(
+        self, batch: dict[str, torch.Tensor], s: torch.Tensor
+    ) -> torch.Tensor:
+        """Project time-independent single features."""
+        s = torch.cat([s, batch["aatype"]], dim=-1)
+        return self.proj_single_cond(s)  # [B, L, c_cond]
+
+    def embed_noise(self, c_noise: torch.Tensor) -> torch.Tensor:
+        """Embed diffusion noise levels into conditioning space."""
+        fourier_embed = self.fourier_embed(c_noise)  # [B, N, d_fourier]
+        fourier_embed = self.layernorm_fourier(fourier_embed)
+        return self.linear_fourier(fourier_embed)  # [B, N, c_cond]
+
+    def apply_transitions(
+        self, s_proj: torch.Tensor, fourier_embed: torch.Tensor
+    ) -> torch.Tensor:
+        """Combine projected single features with noise embeddings and transitions."""
+        s = s_proj[:, None, :, :] + fourier_embed[:, :, None, :]  # [B, N, L, c_cond]
+        for transition in self.transitions:
+            s = s + transition(s)
+        return s
+
     def forward(
         self, batch: dict[str, torch.Tensor], s: torch.Tensor, c_noise: torch.Tensor
     ) -> torch.Tensor:
@@ -102,17 +124,9 @@ class SingleConditioning(nn.Module):
         cond : torch.Tensor
             Tensor of shape (B, N, L, c_s) containing conditioned single embeddings.
         """
-        s = self.proj_single_cond(torch.cat([s, batch["aatype"]], dim=-1))
-
-        # Embed fourier embedding of noise level
-        fourier_embed = self.fourier_embed(c_noise)  # [B, N, d_fourier]
-        fourier_embed = self.linear_fourier(self.layernorm_fourier(fourier_embed))
-        s = s[:, None, :, :] + fourier_embed[:, :, None, :]  # [B, N, L, c_s]
-
-        # Apply transitions
-        for transition in self.transitions:
-            s = s + transition(s)
-        return s
+        return self.apply_transitions(
+            self.project_single(batch, s), self.embed_noise(c_noise)
+        )
 
 
 class PairConditioning(nn.Module):
@@ -125,10 +139,12 @@ class PairConditioning(nn.Module):
         channel_z: int = 128,
         channel_bias: tuple[int, int] = (12, 16),
         channel_rel_pos: int = 73,
+        inf: float = 1e9,
     ):
         super().__init__()
         self.channel_z: int = channel_z
         self.channel_bias: tuple[int, int] = channel_bias
+        self.inf: float = inf
 
         in_channel = channel_z + channel_rel_pos
         self.layernorm = LayerNorm(in_channel, create_offset=False)
@@ -155,7 +171,8 @@ class PairConditioning(nn.Module):
         Returns
         -------
         pair_bias : torch.Tensor
-            Tensor of shape (n_block, B, n_head, L, L) containing attention bias.
+            Tensor of shape (n_block, B, n_head, L, L) containing attention bias
+            with sequence mask folded in.
         """
         # Concatenate relative positional encoding
         rel_pos = batch["seq_rel_pos"]  # [B, L, L, c_rel_pos]
@@ -168,13 +185,18 @@ class PairConditioning(nn.Module):
 
         # Convert to attention bias
         pair_bias = self.linear_bias(self.layernorm_bias(z))
-        # Reshape to (n_block, B, n_head, L, L)
+        # Reshape to (n_block, B, n_head, L, L) and fold sequence mask
         pair_bias = einops.rearrange(
             pair_bias,
             "... q k (n h) -> n ... h q k",
             n=self.channel_bias[0],
             h=self.channel_bias[1],
         ).contiguous()
+        seq_mask = batch["seq_mask"]  # [B, L]
+        pair_bias = (
+            pair_bias
+            + ((~seq_mask).to(pair_bias.dtype) * (-self.inf))[None, :, None, None, :]
+        )
         return pair_bias
 
 
@@ -219,7 +241,7 @@ class DiffusionTransformerStack(nn.Module):
     def forward(
         self,
         a: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         single_cond: torch.Tensor | None,
         pair_bias: torch.Tensor | None,
     ):
@@ -229,8 +251,8 @@ class DiffusionTransformerStack(nn.Module):
         ----------
         a : torch.Tensor
             The single representation tensor (*, L, c_a)
-        mask : torch.Tensor
-            The attention mask tensor (*, L)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, L), or None if folded into pair_bias.
         single_cond : torch.Tensor
             The single conditioning tensor (*, L, c_s)
         pair_bias : torch.Tensor | None
@@ -301,7 +323,7 @@ class DiffusionTransformerBlock(nn.Module):
     def forward(
         self,
         a: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         single_cond: torch.Tensor | None,
         pair_bias: torch.Tensor | None,
     ) -> torch.Tensor:
@@ -313,8 +335,8 @@ class DiffusionTransformerBlock(nn.Module):
             The single representation tensor (*, L, c_a)
         single_cond : torch.Tensor | None
             The single conditioning tensor (*, L, c_cond)
-        mask : torch.Tensor
-            The attention mask tensor (*, L)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, L), or None if folded into pair_bias.
         pair_bias : torch.Tensor | None
             The pair bias tensor (*, H, L, L)
 
@@ -371,9 +393,8 @@ class AtomTransformerStack(nn.Module):
     def forward(
         self,
         a: torch.Tensor,
-        mask: torch.Tensor,
         local_attn_index: LocalAttentionIndex,
-        single_cond: torch.Tensor | None,
+        single_cond_qk: tuple[torch.Tensor, torch.Tensor],
         pair_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """See Section 3.7 Algorithm 23 Diffusion Transformer
@@ -382,61 +403,35 @@ class AtomTransformerStack(nn.Module):
         ----------
         a : torch.Tensor
             The single representation tensor (*, L, 14, c_a)
-        mask : torch.Tensor
-            The attention mask tensor (*, L, 14)
         local_attn_index : LocalAttentionIndex
             The local attention index
-        single_cond : torch.Tensor
-            The single conditioning tensor (*, L, 14, c_cond)
+        single_cond_qk : tuple[torch.Tensor, torch.Tensor]
+            Pre-windowed query and key conditioning tensors.
         pair_bias : torch.Tensor | None
-            The pair bias tensor (num_blocks, *, num_heads, Lq, 14, Lk, L14)
+            The mask-folded pair bias tensor
+            (num_blocks, *, num_heads, Lq * 14, Lk * 14).
 
         Returns
         -------
         a : torch.Tensor
             The output single representation tensor (*, L, 14, c_a)
         """
-        # Create attention mask for local attention
-        attn_mask = local_attn_index.attn_mask  # [*, W, Lq, Lk]
-        # Expand attention mask to atom level
-        attn_mask = einops.repeat(attn_mask, "... q k -> ... (q 14) (k 14)")
+        W, Lq, Lk = local_attn_index.W, local_attn_index.Lq, local_attn_index.Lk
+        single_cond_q, single_cond_k = single_cond_qk
 
-        # Apply input mask to attention mask
-        mask_k = local_attn_index.to_k(mask, dim=-2)  # [*, W, Lk, 14]
-        attn_mask &= einops.rearrange(mask_k, "... w k a -> ... w 1 (k a)", a=14)
-
-        # Create windowed q/k for local attention
-        if single_cond is not None:
-            # [*, L, 14, c_cond] -> [*, W, Lq/Lk, 14, c_cond]
-            single_cond_q, single_cond_k = local_attn_index(single_cond, dim=-3)
-            # [*, W, Lq/Lk, 14, c_cond] -> [*, W, Nq/Nk, c_cond]
-            single_cond_q, single_cond_k = map(
-                lambda x: einops.rearrange(x, "... w l a c -> ... w (l a) c", a=14),
-                (single_cond_q, single_cond_k),
-            )
-        else:
-            single_cond_q, single_cond_k = None, None
-
-        if pair_bias is not None:
-            pair_bias = einops.rearrange(
-                pair_bias,
-                "n ... h q a1 k a2 -> n ... h (q a1) (k a2)",
-            )
-
-        W, Lq = local_attn_index.W, local_attn_index.Lq
+        lead_shape = a.shape[:-3]
+        channel_a = a.shape[-1]
         for i, block in enumerate(self.blocks):
-            # [*, L, 14, c_a] -> [*, W, Lq/Lk, 14, c_a]
-            a_q, a_k = local_attn_index(a, dim=-3)
-            # [*, W, Lq/Lk, 14, c_a] -> [*, W, Nq/Nk, c_a]
-            a_q, a_k = map(
-                lambda x: einops.rearrange(x, "... w l a c -> ... w (l a) c", a=14),
-                (a_q, a_k),
+            # [*, L, 14, c_a] -> [*, W, Nq/Nk, c_a]
+            a_q = a.reshape(*lead_shape, W, Lq * 14, channel_a)
+            a_k = local_attn_index.to_k(a, dim=-3).reshape(
+                *lead_shape, W, Lk * 14, channel_a
             )
             # Apply attention block
             pair_bias_i = pair_bias[i] if pair_bias is not None else None
-            a_q = block(a_q, a_k, attn_mask, single_cond_q, single_cond_k, pair_bias_i)
+            a_q = block(a_q, a_k, None, single_cond_q, single_cond_k, pair_bias_i)
             # [*, W, Nq, c_a] -> [*, L, 14, c_a]
-            a = einops.rearrange(a_q, "... w (q a) c -> ... (w q) a c", q=Lq, w=W, a=14)
+            a = a_q.reshape(*lead_shape, W * Lq, 14, channel_a)
         return a
 
 
@@ -476,7 +471,7 @@ class AtomTransformerBlock(nn.Module):
         self,
         a_q: torch.Tensor,
         a_k: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         single_cond_q: torch.Tensor | None,
         single_cond_k: torch.Tensor | None,
         pair_bias: torch.Tensor | None,
@@ -489,8 +484,8 @@ class AtomTransformerBlock(nn.Module):
             The query single representation tensor (*, Lq, c_a)
         a_k : torch.Tensor
             The key single representation tensor (*, Lk, c_a)
-        mask : torch.Tensor
-            The attention mask tensor (*, Lk)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, Lk), or None if folded into pair_bias.
         pair_bias : torch.Tensor | None
             The pair bias tensor (*, n_head, Lq, Lk)
         cond_q : torch.Tensor

@@ -164,6 +164,7 @@ class FoldingRunner:
         num_recycles: int = 4,
         mlm_prob: float = 0.15,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         length_buckets: Sequence[int] | None = None,
         return_distogram: bool = False,
     ) -> FoldingOutput:
@@ -175,6 +176,7 @@ class FoldingRunner:
                 num_recycles=num_recycles,
                 mlm_prob=mlm_prob,
                 sampling_config=sampling_config,
+                fast=fast,
                 length_buckets=length_buckets,
                 return_distogram=return_distogram,
             )
@@ -189,6 +191,7 @@ class FoldingRunner:
         num_recycles: int = 4,
         mlm_prob: float = 0.15,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         length_buckets: Sequence[int] | None = None,
         max_tokens_per_batch: int = 1024,
         return_distogram: bool = False,
@@ -201,6 +204,7 @@ class FoldingRunner:
             num_recycles=num_recycles,
             mlm_prob=mlm_prob,
             sampling_config=sampling_config,
+            fast=fast,
             length_buckets=length_buckets,
             max_tokens_per_batch=max_tokens_per_batch,
             return_distogram=return_distogram,
@@ -216,6 +220,7 @@ class FoldingRunner:
         num_recycles: int = 4,
         mlm_prob: float = 0.15,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         length_buckets: Sequence[int] | None = None,
         max_tokens_per_batch: int = 1024,
         return_distogram: bool = False,
@@ -259,6 +264,7 @@ class FoldingRunner:
                     num_recycles=num_recycles,
                     mlm_prob=mlm_prob,
                     sampling_config=_config,
+                    fast=fast,
                     return_distogram=return_distogram,
                 )
 
@@ -304,6 +310,7 @@ class FoldingRunner:
         num_recycles: int,
         mlm_prob: float,
         sampling_config: SamplingConfig,
+        fast: bool = False,
         return_distogram: bool = False,
     ) -> dict[str, np.ndarray]:
         device = self.device
@@ -321,6 +328,7 @@ class FoldingRunner:
                 num_recycles=num_recycles,
                 mlm_prob=mlm_prob,
                 sampling_config=sampling_config,
+                fast_diffusion=fast,
             )
         output_keys = {"sample_coords", "plddt", "pae", "ptm"}
         if return_distogram:
