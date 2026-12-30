@@ -211,58 +211,43 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
     return parser
 
 
-def _prepare_templates(args: argparse.Namespace, inputs) -> None:
-    """Validate against all FASTA names and assign templates only to pending targets."""
-    if args.templates:
-        from atlasfold.data.template_input import load_template_json
-
-        template_data = load_template_json(args.templates)
-    else:
-        template_data = {}
-    if args.msa:
-        from atlasfold.data.template_search import load_msa_json
-
-        msa_data = load_msa_json(args.msa)
-    else:
-        msa_data = {}
-
-    known_targets = {item.name for item in inputs}
-    for manifest, data in ((args.templates, template_data), (args.msa, msa_data)):
-        if manifest and (unknown := data.keys() - known_targets):
-            raise ValueError(f"Unknown FASTA targets in {manifest}: {sorted(unknown)}")
+def _prepare_templates(
+    args: argparse.Namespace,
+    inputs: list,
+    all_target_names: set[str],
+) -> list:
+    """Validate template/MSA manifests and resolve templates for pending targets."""
     if not (args.template_search or args.msa or args.templates):
-        return
-    pending = [
-        (index, item)
-        for index, item in enumerate(inputs)
-        if args.overwrite or not (Path(args.out_dir) / item.name / "done.txt").exists()
-    ]
-    if not pending:
-        return
+        return inputs
 
     from atlasfold.common import protein
+    from atlasfold.data.template_input import load_template_json, resolve_templates
+    from atlasfold.data.template_search import TemplateSearch, load_msa_json
 
-    search = None
-    logger = logging.getLogger("atlasfold.multimer")
-    total = len(pending)
-    for step, (index, item) in enumerate(pending, start=1):
+    template_data = load_template_json(args.templates) if args.templates else {}
+    msa_data = load_msa_json(args.msa) if args.msa else {}
+
+    for manifest, data in ((args.templates, template_data), (args.msa, msa_data)):
+        if manifest and (unknown := data.keys() - all_target_names):
+            raise ValueError(f"Unknown FASTA targets in {manifest}: {sorted(unknown)}")
+    if not inputs:
+        return inputs
+
+    by_target: list[dict[str, list]] = [{} for _ in inputs]
+    search_items: list[tuple[int, str, str, Path | None]] = []
+    searched_targets: set[int] = set()
+
+    for idx, item in enumerate(inputs):
         ids = protein._default_chain_ids(len(item.chains))
         explicit_specs = template_data.get(item.name, {})
         msa_specs = msa_data.get(item.name, {})
         if unknown := set(msa_specs) - set(ids):
             raise ValueError(f"{item.name}: unknown MSA chains {sorted(unknown)}.")
 
-        by_chain = {}
         if explicit_specs:
-            from atlasfold.data.template_input import resolve_templates
-
             resolved = resolve_templates(item.name, item.chains, explicit_specs)
-            for chain, hits in resolved.items():
-                if hits:
-                    by_chain[chain] = hits
+            by_target[idx] = {chain: hits for chain, hits in resolved.items() if hits}
 
-        start = timer()
-        searched = False
         for chain, sequence in zip(ids, item.chains, strict=True):
             if chain in explicit_specs:
                 continue
@@ -272,25 +257,35 @@ def _prepare_templates(args: argparse.Namespace, inputs) -> None:
                 msa = None
             else:
                 continue
-            if search is None:
-                from atlasfold.data.template_search import TemplateSearch
+            search_items.append((idx, chain, sequence, msa))
+            searched_targets.add(idx)
 
-                search = TemplateSearch(
-                    template_dir=args.template_dir,
-                    pdb_seqres=args.pdb_seqres,
-                    root_dir=args.template_root_dir,
-                    cache_dir=args.cache_dir,
-                    max_template_date=args.max_template_date,
-                    cpus=args.template_search_cpus,
-                )
-            searched = True
-            hits = search.search(sequence, msa)
+    logger = logging.getLogger("atlasfold.multimer")
+    if search_items:
+        search = TemplateSearch(
+            template_dir=args.template_dir,
+            pdb_seqres=args.pdb_seqres,
+            root_dir=args.template_root_dir,
+            cache_dir=args.cache_dir,
+            max_template_date=args.max_template_date,
+            cpus=args.template_search_cpus,
+        )
+        start = timer()
+        results = search.search_batch([(seq, msa) for _, _, seq, msa in search_items])
+        logger.info(
+            "Batch template search complete for %d chain queries in %.2fs",
+            len(search_items),
+            timer() - start,
+        )
+        for (idx, chain, _, _), hits in zip(search_items, results, strict=True):
             if hits:
-                by_chain[chain] = hits
+                by_target[idx][chain] = hits
 
-        if by_chain:
-            inputs[index] = item._replace(templates=by_chain)
-        if searched:
+    total = len(inputs)
+    updated = []
+    for idx, (item, by_chain) in enumerate(zip(inputs, by_target, strict=True)):
+        updated.append(item._replace(templates=by_chain) if by_chain else item)
+        if idx in searched_targets:
             parts = [
                 f"{chain}=["
                 + ", ".join(
@@ -302,13 +297,13 @@ def _prepare_templates(args: argparse.Namespace, inputs) -> None:
                 for chain, hits in by_chain.items()
             ]
             logger.info(
-                "Template search [%d/%d] %s: %s (%.2fs)",
-                step,
+                "Template search [%d/%d] %s: %s",
+                idx + 1,
                 total,
                 item.name,
                 ", ".join(parts) if parts else "none",
-                timer() - start,
             )
+    return updated
 
 
 def run(args: argparse.Namespace, inputs=None) -> None:
@@ -402,7 +397,6 @@ def run(args: argparse.Namespace, inputs=None) -> None:
                 f"Duplicates: {sorted(set(duplicates))}"
             )
 
-        _prepare_templates(args, inputs)
         return inputs
 
     def load_model(
@@ -559,7 +553,9 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     # Keep global matmul precision at highest so the trunk stays exact;
     # --fast enables TF32 strictly inside diffusion sampling.
     torch.set_float32_matmul_precision("highest")
-    inputs = load_inputs(args) if inputs is None else list(inputs)
+    from_fasta = inputs is None
+    inputs = load_inputs(args) if from_fasta else list(inputs)
+    all_target_names = {item.name for item in inputs}
     inputs.sort(key=lambda item: (item.length, item.name))
     num_residues = [item.length for item in inputs]
     logger.info(
@@ -570,7 +566,6 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     )
 
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     # Filter out completed targets unless --overwrite is set.
     if not args.overwrite:
@@ -582,9 +577,14 @@ def run(args: argparse.Namespace, inputs=None) -> None:
             logger.info("Skipping %d completed targets.", num_skipped)
         inputs = filtered
 
+    if from_fasta:
+        inputs = _prepare_templates(args, inputs, all_target_names)
+
     if len(inputs) == 0:
         logger.info("All targets are complete. Nothing to do.")
         return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     for item in inputs:
         if item.templates is not None:

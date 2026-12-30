@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import logging
 import re
 import shutil
 import tempfile
+import threading
 import zlib
+from collections import OrderedDict
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from http.client import HTTPException
@@ -31,6 +36,20 @@ from atlasfold.data.template_input import (
 
 logger = logging.getLogger("atlasfold.multimer")
 
+_MSA_SEARCH_KWARGS = {
+    "F1": 0.1,
+    "F2": 0.1,
+    "F3": 0.1,
+    "E": 100,
+    "incE": 100,
+    "domE": 100,
+    "incdomE": 100,
+}
+_ENTRY_CACHE_SIZE = 64
+_DELETE_DOT_WS = str.maketrans("", "", ". \t\n\r\v\f")
+_DELETE_LOWER = str.maketrans("", "", "abcdefghijklmnopqrstuvwxyz")
+_LOWER_RUN_RE = re.compile(r"[a-z]+")
+
 
 def load_msa_json(path: Path) -> dict[str, dict[str, Path]]:
     """Resolve one A3M per requested target and chain, relative to the manifest."""
@@ -50,37 +69,98 @@ def load_msa_json(path: Path) -> dict[str, dict[str, Path]]:
 def _profile(path: Path, query: str, alphabet):
     from pyhmmer import easel, plan7
 
-    rows = [re.sub(r"[.\s]", "", s) for _, s in read_fasta(path)]
-    match_rows = [re.sub(r"[a-z]", "", row) for row in rows]
+    rows = [s.translate(_DELETE_DOT_WS) for _, s in read_fasta(path)]
+    match_rows = [row.translate(_DELETE_LOWER) for row in rows]
     if not rows or _normalize_sequence(match_rows[0]) != query:
         raise ValueError(f"{path}: A3M query does not match the FASTA chain.")
-    rows[0] = query
-    if any(len(row) != len(query) for row in match_rows):
+    rows[0] = match_rows[0] = query
+    query_len = len(query)
+    if any(len(row) != query_len for row in match_rows):
         raise ValueError(f"{path}: expected equal widths after removing A3M inserts.")
 
-    # Keep insertions, padding each insertion region across the alignment.
-    parts = [re.split(r"([^a-z])", row) for row in rows]
-    widths = [max(map(len, column)) for column in zip(*parts, strict=True)]
-    rows = [
-        "".join(
-            part.upper().ljust(width, "-")
-            for part, width in zip(row, widths, strict=True)
-        )
-        for row in parts
-    ]
+    # Track only columns that actually contain lowercase A3M insertions.
+    widths = [0] * (query_len + 1)
+    row_inserts: dict[int, dict[int, str]] = {}
+    for idx, row in enumerate(rows):
+        if len(row) == query_len:
+            continue
+        inserts: dict[int, str] = {}
+        inserted = 0
+        for match in _LOWER_RUN_RE.finditer(row):
+            col = match.start() - inserted
+            text = match.group(0)
+            length = len(text)
+            inserts[col] = text.upper()
+            if length > widths[col]:
+                widths[col] = length
+            inserted += length
+        row_inserts[idx] = inserts
+
+    insert_cols = [col for col, width in enumerate(widths) if width]
+    if insert_cols:
+        slices = []
+        gaps = []
+        prev = 0
+        for col in insert_cols:
+            slices.append((prev, col))
+            gaps.append("-" * widths[col])
+            prev = col
+        tail_start = prev
+
+        padded_rows = []
+        for idx, match_row in enumerate(match_rows):
+            inserts = row_inserts.get(idx)
+            parts = []
+            if inserts is None:
+                for (start, end), gap in zip(slices, gaps, strict=True):
+                    if end > start:
+                        parts.append(match_row[start:end])
+                    parts.append(gap)
+            else:
+                for col, (start, end), gap in zip(insert_cols, slices, gaps, strict=True):
+                    if end > start:
+                        parts.append(match_row[start:end])
+                    text = inserts.get(col)
+                    parts.append(gap if text is None else text.ljust(widths[col], "-"))
+            if tail_start < query_len:
+                parts.append(match_row[tail_start:])
+            padded_rows.append("".join(parts))
+
+        ref_parts = []
+        for (start, end), col in zip(slices, insert_cols, strict=True):
+            if end > start:
+                ref_parts.append("x" * (end - start))
+            ref_parts.append("." * widths[col])
+        if tail_start < query_len:
+            ref_parts.append("x" * (query_len - tail_start))
+        reference = "".join(ref_parts)
+    else:
+        padded_rows = match_rows
+        reference = "x" * query_len
+
     msa = easel.TextMSA(
         name="query",
         sequences=[
-            easel.TextSequence(name=str(i), sequence=row) for i, row in enumerate(rows)
+            easel.TextSequence(name=str(i), sequence=row)
+            for i, row in enumerate(padded_rows)
         ],
     )
     # Query positions are match states; padded insertion columns are insert states.
-    msa.reference = "".join(
-        "x" if i % 2 else "." * width for i, width in enumerate(widths)
-    )
+    msa.reference = reference
     builder = plan7.Builder(alphabet, architecture="hand")
     hmm, _, _ = builder.build_msa(msa.digitize(alphabet), plan7.Background(alphabet))
     return hmm
+
+
+def _build_msa_hmm_bytes(item: tuple[str, Path]) -> bytes:
+    """Build a plan7 HMM profile from an A3M file and return its binary bytes."""
+    from pyhmmer import easel
+
+    query, path = item
+    hmm = _profile(path, query, easel.Alphabet.amino())
+    buf = io.BytesIO()
+    hmm.write(buf, binary=True)
+    return buf.getvalue()
 
 
 @contextmanager
@@ -93,26 +173,28 @@ def _cache_path(path: Path):
         output.replace(path)
 
 
-def _read_download(path: Path) -> tuple[gemmi.cif.Block, gemmi.Structure]:
+def _read_block(path: Path) -> gemmi.cif.Block:
     # Reading to EOF verifies the gzip checksum, including for older cache files.
     with gzip.open(path, "rb") as source:
         block = gemmi.cif.read_string(source.read()).sole_block()
     if not block.find_values("_atom_site.id"):
         raise ValueError(f"No atom records in {path.name}.")
-    return block, _parse_structure(block)
+    return block
 
 
-def _fetch_structure(path: Path) -> tuple[gemmi.cif.Block, gemmi.Structure]:
+def _fetch_structure(path: Path) -> tuple[gemmi.cif.Block, gemmi.Structure | None]:
     if path.is_file():
         try:
-            return _read_download(path)
+            return _read_block(path), None
         except (OSError, EOFError, zlib.error, RuntimeError, ValueError) as exc:
             logger.warning("Refreshing unreadable %s: %s", path.name, exc)
     with _cache_path(path) as output:
         url = f"https://files.rcsb.org/download/{path.name}"
         with urlopen(url, timeout=60) as response, output.open("wb") as out:
             shutil.copyfileobj(response, out)
-        return _read_download(output)
+        block = _read_block(output)
+        # Validate models before publishing so unreadable downloads are never cached.
+        return block, _parse_structure(block)
 
 
 def _aligned_domains(query: str, hits):
@@ -274,7 +356,10 @@ class TemplateSearch:
         self._total_targets = 0
         self._target_groups: dict[str, list[str]] = {}
         self._cache: dict[tuple[str, Path | None], list[TemplateInput]] = {}
-        self._last_entry: tuple[str, tuple[Path, gemmi.Structure] | None] | None = None
+        self._entry_cache: OrderedDict[str, tuple[Path, gemmi.Structure]] = OrderedDict()
+        self._rejected_entries: set[str] = set()
+        self._cache_lock = threading.Lock()
+        self._entry_locks: dict[str, threading.Lock] = {}
 
     def _resolve_seqres(self) -> Path:
         if self.seqres is not None:
@@ -302,27 +387,137 @@ class TemplateSearch:
         msa: str | Path | None = None,
     ) -> list[TemplateInput]:
         """Search templates for one protein sequence, optionally using an A3M profile."""
-        query = _normalize_sequence(sequence)
-        if not query:
-            raise ValueError("Empty query sequence.")
-        path = Path(msa) if msa is not None else None
-        key = (query, path)
-        if key not in self._cache:
-            hits = (
-                self._search_sequence(query)
-                if path is None
-                else self._search_msa(query, path)
-            )
-            self._cache[key] = _filter_hits(
-                query, hits, self._get_entry, self._target_groups
-            )
-        return list(self._cache[key])
+        return self.search_batch([(sequence, msa)])[0]
+
+    def search_batch(
+        self,
+        queries: Sequence[tuple[str, str | Path | None]],
+    ) -> list[list[TemplateInput]]:
+        """Search templates for multiple (sequence, msa) queries in batch.
+
+        Parameters
+        ----------
+        queries : Sequence[tuple[str, str | Path | None]]
+            Sequence of (sequence, msa) pairs, where msa is an A3M file path or None.
+
+        Returns
+        -------
+        list[list[TemplateInput]]
+            Selected templates for each query in input order.
+        """
+        keys: list[tuple[str, Path | None]] = []
+        pending: dict[tuple[str, Path | None], None] = {}
+        for sequence, msa in queries:
+            query = _normalize_sequence(sequence)
+            if not query:
+                raise ValueError("Empty query sequence.")
+            path = Path(msa) if msa is not None else None
+            key = (query, path)
+            keys.append(key)
+            if key not in self._cache:
+                pending[key] = None
+        if not pending:
+            return [list(self._cache[key]) for key in keys]
+
+        try:
+            from pyhmmer import easel, plan7
+        except ImportError as exc:
+            raise ImportError("Template search requires 'pyhmmer>=0.12'.") from exc
+
+        alphabet = easel.Alphabet.amino()
+        seq_keys = [(query, path) for query, path in pending if path is None]
+        msa_keys = [(query, path) for query, path in pending if path is not None]
+
+        msa_hmms = []
+        if msa_keys:
+            # Build A3M profiles before loading SEQRES so forked workers stay lean
+            # and invalid A3M inputs fail fast.
+            if self.cpus > 1 and len(msa_keys) > 1:
+                workers = min(self.cpus, len(msa_keys))
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    raw_hmms = list(pool.map(_build_msa_hmm_bytes, msa_keys))
+                for data in raw_hmms:
+                    with plan7.HMMFile(io.BytesIO(data)) as hmm_file:
+                        msa_hmms.append(hmm_file.read())
+            else:
+                msa_hmms = [_profile(path, query, alphabet) for query, path in msa_keys]
+
+        if seq_keys:
+            builder = plan7.Builder(alphabet)
+            bg = plan7.Background(alphabet)
+            # The single-sequence profile used by phmmer.
+            seq_hmms = [
+                builder.build(
+                    easel.TextSequence(name="query", sequence=query).digitize(alphabet),
+                    bg,
+                )[0]
+                for query, _ in seq_keys
+            ]
+            self._run_batch(seq_keys, seq_hmms, alphabet)
+
+        if msa_keys:
+            self._run_batch(msa_keys, msa_hmms, alphabet, **_MSA_SEARCH_KWARGS)
+
+        return [list(self._cache[key]) for key in keys]
+
+    def _run_batch(
+        self,
+        batch_keys: list[tuple[str, Path | None]],
+        hmms,
+        alphabet,
+        **kwargs,
+    ) -> None:
+        hits_iter = self._search_hmms(hmms, alphabet, **kwargs)
+        if self.cpus > 1 and len(batch_keys) > 1:
+            workers = min(self.cpus, len(batch_keys))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    (
+                        (query, path),
+                        pool.submit(
+                            _filter_hits,
+                            query,
+                            hits,
+                            self._get_entry,
+                            self._target_groups,
+                        ),
+                    )
+                    for (query, path), hits in zip(batch_keys, hits_iter, strict=True)
+                ]
+                for key, future in futures:
+                    self._cache[key] = future.result()
+        else:
+            for (query, path), hits in zip(batch_keys, hits_iter, strict=True):
+                self._cache[(query, path)] = _filter_hits(
+                    query, hits, self._get_entry, self._target_groups
+                )
 
     def _get_entry(self, entry: str) -> tuple[Path, gemmi.Structure] | None:
-        # Consecutive hits often refer to different chains of the same PDB entry.
-        if self._last_entry is None or self._last_entry[0] != entry:
-            self._last_entry = (entry, self._load_entry(entry))
-        return self._last_entry[1]
+        with self._cache_lock:
+            if entry in self._rejected_entries:
+                return None
+            if entry in self._entry_cache:
+                self._entry_cache.move_to_end(entry)
+                return self._entry_cache[entry]
+            lock = self._entry_locks.setdefault(entry, threading.Lock())
+
+        with lock:
+            with self._cache_lock:
+                if entry in self._rejected_entries:
+                    return None
+                if entry in self._entry_cache:
+                    self._entry_cache.move_to_end(entry)
+                    return self._entry_cache[entry]
+            result = self._load_entry(entry)
+            with self._cache_lock:
+                if result is None:
+                    self._rejected_entries.add(entry)
+                else:
+                    self._entry_cache[entry] = result
+                    self._entry_cache.move_to_end(entry)
+                    if len(self._entry_cache) > _ENTRY_CACHE_SIZE:
+                        self._entry_cache.popitem(last=False)
+                return result
 
     def _load_targets(self, alphabet):
         from pyhmmer import easel
@@ -356,50 +551,18 @@ class TemplateSearch:
             )
         return self._targets
 
-    def _search_hmm(self, hmm, alphabet, **kwargs):
+    def _search_hmms(self, hmms, alphabet, **kwargs):
         from pyhmmer import hmmsearch
 
         targets = self._load_targets(alphabet)
-        (hits,) = hmmsearch(
-            hmm,
+        parallel = "queries" if len(hmms) >= self.cpus else "targets"
+        return hmmsearch(
+            hmms,
             targets,
             cpus=self.cpus,
-            parallel="targets",
+            parallel=parallel,
             Z=self._total_targets or None,
             **kwargs,
-        )
-        return hits
-
-    def _search_sequence(self, query: str):
-        try:
-            from pyhmmer import easel, plan7
-        except ImportError as exc:
-            raise ImportError("Template search requires 'pyhmmer>=0.12'.") from exc
-
-        alphabet = easel.Alphabet.amino()
-        # The single-sequence profile used by phmmer.
-        sequence = easel.TextSequence(name="query", sequence=query).digitize(alphabet)
-        hmm, _, _ = plan7.Builder(alphabet).build(sequence, plan7.Background(alphabet))
-        return self._search_hmm(hmm, alphabet)
-
-    def _search_msa(self, query: str, msa: Path):
-        try:
-            from pyhmmer import easel
-        except ImportError as exc:
-            raise ImportError("Template search requires 'pyhmmer>=0.12'.") from exc
-
-        alphabet = easel.Alphabet.amino()
-        hmm = _profile(msa, query, alphabet)
-        return self._search_hmm(
-            hmm,
-            alphabet,
-            F1=0.1,
-            F2=0.1,
-            F3=0.1,
-            E=100,
-            incE=100,
-            domE=100,
-            incdomE=100,
         )
 
     def _load_entry(self, entry: str) -> tuple[Path, gemmi.Structure] | None:
