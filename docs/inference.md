@@ -58,7 +58,7 @@ Measured GPU memory and runtime across sequence lengths are available in the [pe
 AtlasFold-M runs without templates by default.
 Templates can be provided explicitly (`--templates`), searched from per-chain MSAs (`--msa`), or searched automatically from input sequences (`--template-search`).
 These options can be combined and are applied per chain in that precedence order (`--templates`, then `--msa`, then `--template-search`).
-Each chain uses up to two templates; if more than two are supplied for a chain, only the first two are used.
+Each chain uses up to three templates; if more than three are supplied for a chain, only the first three are used.
 
 #### Automatic template search
 
@@ -157,6 +157,7 @@ Defaults are shared unless shown as monomer / multimer.
 | `--num-steps` | Automatic / `200` | Diffusion steps; monomer uses the length-dependent [diffusion schedule](#diffusion-configuration). |
 | `--mlm-prob` | `0.15` / `0.20` | LM masking probability during recycling; greater than 0 and at most 1. |
 | `--kernel` | `auto` | Triangle backend: `auto`, `torch`, `triton`, or `cuequiv`; `auto` prefers Triton, then cuEquivariance, then Torch on CUDA; other devices use Torch. |
+| `--fast` | Off | Use TF32 float32 matrix multiplication precision during diffusion sampling for faster inference with minor numerical differences. |
 | `--device` | CUDA if available, otherwise CPU | Torch device, such as `cuda:0` or `cpu`; excludes `--gpu-ids`. |
 | `--gpu-ids` | Not set | Distribute targets across unique non-negative visible CUDA device IDs; excludes `--device`. |
 | `--max-tokens-per-batch` | `1024` | Bucketed-residue budget per model call, per GPU; controls batching rather than maximum sequence length. |

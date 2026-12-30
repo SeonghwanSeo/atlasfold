@@ -225,6 +225,7 @@ The Python runner options and defaults are:
 | `num_recycles` | `4` | `10` | Number of recycling iterations. |
 | `mlm_prob` | `0.15` | `0.20` | Probability of masking LM input residues during inference. |
 | `sampling_config` | Length-dependent | 200 diffusion steps | Optional `SamplingConfig` override. |
+| `fast` | `False` | `False` | Enable TF32 float32 matrix multiplication precision during diffusion sampling for faster inference with minor numerical differences. |
 | `length_buckets` | Automatic | Automatic | Optional explicit residue-length buckets. |
 | `max_tokens_per_batch` | `1024` | `1024` | Bucketed token budget accepted by iterator methods. |
 | `return_distogram` | `False` | `False` | Return raw distogram logits and boundaries. |

@@ -75,6 +75,7 @@ atlasfold multimer --input-fasta multimer.fasta --out-dir predictions/multimer/
 
 Both commands default to `--seeds 1 --num-samples 5`.
 Use `--seeds 1 2 3` to run three seeds; with five diffusion samples per seed, this produces 15 structures per target.
+Pass `--fast` to enable TF32 precision during diffusion sampling for faster inference with minor numerical differences.
 
 AtlasFold-M supports templates, which can be provided explicitly (`--templates`) or searched from sequence (`--template-search`) or MSA (`--msa`).
 See the [inference guide](docs/inference.md#multimer-templates) and [Python API](docs/python_api.md#multimer-templates).
@@ -106,21 +107,23 @@ Peak GPU memory grows with total residue length when generating five diffusion s
 
 | Total residues | AtlasFold | AtlasFold-M |
 | ---: | ---: | ---: |
-| 256 | 7.22 GiB | 7.31 GiB |
-| 512 | 8.80 GiB | 9.07 GiB |
-| 1,024 | 15.02 GiB | 16.05 GiB |
-| 1,536 | 25.36 GiB | 27.63 GiB |
-| 2,048 | 39.81 GiB | 43.83 GiB |
+| 256 | 7.25 GiB | 7.37 GiB |
+| 512 | 8.83 GiB | 9.13 GiB |
+| 1,024 | 15.05 GiB | 16.11 GiB |
+| 1,536 | 25.39 GiB | 27.70 GiB |
+| 2,048 | 39.84 GiB | 43.89 GiB |
 
 For multi-target workloads, batched inference substantially increases throughput.
 With five diffusion samples and up to 4,096 residues processed per batch:
 
-| Workload | Unbatched | Batched | Throughput gain |
-| --- | ---: | ---: | ---: |
-| AtlasFold, 64-residue monomers | 0.775 sequences/s | 9.663 sequences/s | 12.5× |
-| AtlasFold-M, 256-residue complexes | 0.149 complexes/s | 0.314 complexes/s | 2.1× |
+| Workload | Mode | Unbatched | Batched | Throughput gain |
+| --- | --- | ---: | ---: | ---: |
+| AtlasFold, 64-residue monomers | Default | 1.46 sequences/s | 9.93 sequences/s | 6.8× |
+| AtlasFold, 64-residue monomers | Fast | 1.53 sequences/s | 13.59 sequences/s | 8.9× |
+| AtlasFold-M, 256-residue complexes | Default | 0.220 complexes/s | 0.285 complexes/s | 1.3× |
+| AtlasFold-M, 256-residue complexes | Fast | 0.301 complexes/s | 0.397 complexes/s | 1.3× |
 
-Measurements were collected on a single NVIDIA B200 using PyTorch 2.10.0, CUDA 12.8, and cuEquivariance 0.10.0.
+Measurements were collected on a single NVIDIA H100 SXM 80GB GPU using PyTorch 2.10.0, CUDA 12.8, and Triton 3.6.0.
 See the [performance guide](docs/performance.md) for the complete memory and runtime measurements.
 
 ## Python API
