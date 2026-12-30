@@ -115,6 +115,14 @@ def create_parser(prog: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     runtime.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Use TF32 float32 matrix multiplication precision for faster "
+            "diffusion inference with minor numerical differences."
+        ),
+    )
+    runtime.add_argument(
         "--max-tokens-per-batch",
         type=int,
         default=1024,
@@ -548,7 +556,8 @@ def run(args: argparse.Namespace, inputs=None) -> None:
     # Set up logging
     logger = setup_logger()
 
-    # Set torch matmul precision to highest for better performance.
+    # Keep global matmul precision at highest so the trunk stays exact;
+    # --fast enables TF32 strictly inside diffusion sampling.
     torch.set_float32_matmul_precision("highest")
     inputs = load_inputs(args) if inputs is None else list(inputs)
     inputs.sort(key=lambda item: (item.length, item.name))
@@ -600,12 +609,13 @@ def run(args: argparse.Namespace, inputs=None) -> None:
 
     logger.info(
         "Starting multimer inference: seeds=%s, num_samples=%d, "
-        "num_recycles=%d, mlm_prob=%s, num_steps=%d, format=%s",
+        "num_recycles=%d, mlm_prob=%s, num_steps=%d, fast=%s, format=%s",
         args.seeds,
         args.num_samples,
         args.num_recycles,
         args.mlm_prob,
         args.num_steps,
+        args.fast,
         args.format,
     )
 
@@ -620,6 +630,7 @@ def run(args: argparse.Namespace, inputs=None) -> None:
         num_recycles=args.num_recycles,
         mlm_prob=args.mlm_prob,
         sampling_config=sampling_config,
+        fast=args.fast,
         length_buckets=args.length_buckets,
         max_tokens_per_batch=args.max_tokens_per_batch,
         return_distogram=args.save_distogram,

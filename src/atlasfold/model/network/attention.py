@@ -2,7 +2,6 @@
 See Section 3.7 Algorithm 24 of the AlphaFold3 paper.
 """
 
-import einops
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -43,7 +42,7 @@ class Attention(nn.Module):
         self,
         a_q: torch.Tensor,
         a_k: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         pair_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Forward pass.
@@ -54,8 +53,9 @@ class Attention(nn.Module):
             The query input tensor (*, Lq, c_a).
         a_k : torch.Tensor
             The key/value input tensor (*, Lk, c_a).
-        mask : torch.Tensor
-            The attention mask tensor (*, 1, Lk) or (*, Lq, Lk)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, 1, Lk) or (*, Lq, Lk). If None, any
+            masking is assumed to be already folded into pair_bias.
         pair_bias : torch.Tensor | None
             The attention bias tensor (*, H, Lq, Lk)
 
@@ -68,11 +68,10 @@ class Attention(nn.Module):
         q = self.linear_q(a_q)  # [*, Lq, c]
         k, v = self.linear_k(a_k), self.linear_v(a_k)  # [*, Lk, c]
 
-        # Reshape the query, key, and value tensors for multi-head attention.
-        q, k, v = map(
-            lambda t: einops.rearrange(t, "... l (h d) -> ... h l d", h=self.num_heads),
-            (q, k, v),
-        )  # [*, H, Lq/k, c_h]
+        # Reshape q, k, v for multi-head attention: [*, H, Lq/k, c_h]
+        q = q.unflatten(-1, (self.num_heads, self.head_dim)).transpose(-3, -2)
+        k = k.unflatten(-1, (self.num_heads, self.head_dim)).transpose(-3, -2)
+        v = v.unflatten(-1, (self.num_heads, self.head_dim)).transpose(-3, -2)
 
         # Compute attention weights and output
         if self.use_high_precision:
@@ -82,7 +81,8 @@ class Attention(nn.Module):
                 q *= self.head_dim**-0.5
                 # Compute attention weights
                 attn = q @ k.mT  # [*, H, Lq, Lk]
-                attn += ((~mask).float() * -self.inf).unsqueeze(-3)
+                if mask is not None:
+                    attn += ((~mask).float() * -self.inf).unsqueeze(-3)
                 if pair_bias is not None:
                     attn += pair_bias
                 # Compute attention output
@@ -90,13 +90,15 @@ class Attention(nn.Module):
             out = attn @ v  # [*, H, Lq, c_h]
         else:
             # Use Scaled Dot-Product Attention (SDPA)
-            # Compute bias
-            attn_bias = (~mask).to(q.dtype) * (-self.inf)
-            attn_bias = attn_bias.unsqueeze(-3)  # [*, 1, Lq, Lk]
-            if pair_bias is not None:
-                attn_bias = attn_bias + pair_bias.to(q.dtype)  # [*, H, Lq, Lk]
+            if mask is None:
+                attn_bias = pair_bias.to(q.dtype) if pair_bias is not None else None
+            else:
+                attn_bias = (~mask).to(q.dtype) * (-self.inf)
+                attn_bias = attn_bias.unsqueeze(-3)  # [*, 1, Lq, Lk]
+                if pair_bias is not None:
+                    attn_bias = attn_bias + pair_bias.to(q.dtype)  # [*, H, Lq, Lk]
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
-        out = einops.rearrange(out, "... h lq d -> ... lq (h d)")  # [*, Lq, c]
+        out = out.transpose(-3, -2).flatten(-2)  # [*, Lq, c]
         return out
 
 
@@ -141,7 +143,7 @@ class SelfAttention(nn.Module):
     def forward(
         self,
         a: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         pair_bias: torch.Tensor | None = None,
         single_cond: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -151,8 +153,9 @@ class SelfAttention(nn.Module):
         ----------
         a : torch.Tensor
             The input tensor (*, L, c_a).
-        mask : torch.Tensor
-            The attention mask tensor (*, L) or (*, L, L)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, L) or (*, L, L). If None, any masking
+            is assumed to be already folded into pair_bias.
         pair_bias : torch.Tensor | None
             The optional attention bias tensor (*, H, L, L)
         single_cond : torch.Tensor | None
@@ -175,7 +178,7 @@ class SelfAttention(nn.Module):
             assert single_cond is None
             a = self.layernorm_a(a)
 
-        if mask.ndim == a.ndim - 1:
+        if mask is not None and mask.ndim == a.ndim - 1:
             mask = mask.unsqueeze(-2)  # [*, L] -> [*, 1, L]
 
         out = self.attn(a, a, mask, pair_bias)  # [*, L, c]
@@ -235,7 +238,7 @@ class CrossAttention(nn.Module):
         self,
         a_q: torch.Tensor,
         a_k: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         pair_bias: torch.Tensor | None = None,
         single_cond_q: torch.Tensor | None = None,
         single_cond_k: torch.Tensor | None = None,
@@ -248,8 +251,9 @@ class CrossAttention(nn.Module):
             The query input tensor (*, Lq, c_a).
         a_k : torch.Tensor
             The key/value input tensor (*, Lk, c_a).
-        mask : torch.Tensor
-            The attention mask tensor (*, Lk) or (*, Lq, Lk)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, Lk) or (*, Lq, Lk). If None, any
+            masking is assumed to be already folded into pair_bias.
         pair_bias : torch.Tensor | None
             The attention bias tensor (*, H, Lq, Lk)
         single_cond_q : torch.Tensor | None
@@ -277,7 +281,7 @@ class CrossAttention(nn.Module):
         else:
             assert pair_bias is None
 
-        if mask.ndim == a_q.ndim - 1:
+        if mask is not None and mask.ndim == a_q.ndim - 1:
             mask = mask.unsqueeze(-2)  # [*, Lk] -> [*, 1, Lk]
 
         # Prepare attention pair bias input

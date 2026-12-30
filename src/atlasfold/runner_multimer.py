@@ -204,6 +204,7 @@ class MultimerFoldingRunner:
         seeds: int | Sequence[int] = 1,
         num_recycles: int = 10,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         mlm_prob: float = 0.20,
         length_buckets: Sequence[int] | None = None,
         return_distogram: bool = False,
@@ -216,6 +217,7 @@ class MultimerFoldingRunner:
                 num_recycles=num_recycles,
                 mlm_prob=mlm_prob,
                 sampling_config=sampling_config,
+                fast=fast,
                 length_buckets=length_buckets,
                 return_distogram=return_distogram,
             )
@@ -229,6 +231,7 @@ class MultimerFoldingRunner:
         seeds: int | Sequence[int] = 1,
         num_recycles: int = 10,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         mlm_prob: float = 0.20,
         length_buckets: Sequence[int] | None = None,
         max_tokens_per_batch: int = 1024,
@@ -241,6 +244,7 @@ class MultimerFoldingRunner:
             seeds=seeds,
             num_recycles=num_recycles,
             sampling_config=sampling_config,
+            fast=fast,
             mlm_prob=mlm_prob,
             length_buckets=length_buckets,
             max_tokens_per_batch=max_tokens_per_batch,
@@ -256,6 +260,7 @@ class MultimerFoldingRunner:
         seeds: int | Sequence[int] = 1,
         num_recycles: int = 10,
         sampling_config: SamplingConfig | None = None,
+        fast: bool = False,
         mlm_prob: float = 0.20,
         length_buckets: Sequence[int] | None = None,
         max_tokens_per_batch: int = 1024,
@@ -299,6 +304,7 @@ class MultimerFoldingRunner:
                     num_recycles=num_recycles,
                     mlm_prob=mlm_prob,
                     sampling_config=sampling_config,
+                    fast=fast,
                     return_distogram=return_distogram,
                 )
 
@@ -342,6 +348,7 @@ class MultimerFoldingRunner:
         num_recycles: int,
         mlm_prob: float,
         sampling_config: SamplingConfig,
+        fast: bool = False,
         return_distogram: bool = False,
     ) -> dict[str, np.ndarray]:
         device = self.device
@@ -359,6 +366,7 @@ class MultimerFoldingRunner:
                 num_recycles=num_recycles,
                 mlm_prob=mlm_prob,
                 sampling_config=sampling_config,
+                fast_diffusion=fast,
             )
         output_keys = {
             "sample_coords",

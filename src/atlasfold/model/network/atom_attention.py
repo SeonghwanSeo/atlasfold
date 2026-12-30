@@ -1,3 +1,5 @@
+import dataclasses
+
 import einops
 import torch
 import torch.nn as nn
@@ -5,6 +7,19 @@ import torch.nn as nn
 from atlasfold.model.network.diffusion_transformer import AtomTransformerStack
 from atlasfold.model.network.misc import LocalAttentionIndex
 from atlasfold.model.network.primitives import LayerNorm, LinearNoBias
+
+
+@dataclasses.dataclass
+class AtomAttentionCache:
+    """Time-independent atom attention tensors reused across diffusion steps."""
+
+    local_attn_index: LocalAttentionIndex
+    enc_pair_bias: torch.Tensor  # [Nblocks, B, 1, W, H, Lq*14, Lk*14]
+    dec_pair_bias: torch.Tensor  # [Nblocks, B, 1, W, H, Lq*14, Lk*14]
+    atom_c: torch.Tensor  # [B, 1, L, 14, C_a]
+    atom_c_qk: tuple[torch.Tensor, torch.Tensor]  # [B, 1, W, Nq/Nk, C_a]
+    atom_mask_f: torch.Tensor  # [B, 1, L, 14, 1]
+    num_atoms: torch.Tensor  # [B, 1, L, 1]
 
 
 class AtomAttentionStack(nn.Module):
@@ -39,63 +54,56 @@ class AtomAttentionStack(nn.Module):
             channel_atom, channel_atom, num_heads, num_blocks
         )
 
+    def prepare_pair_bias(
+        self,
+        rel_pos: torch.Tensor,
+        atom_attn_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project atom relative position encodings into mask-folded pair bias."""
+        p = self.linear_pair_bais(rel_pos)
+        p = einops.rearrange(
+            p,
+            "... q a1 k a2 (n h) -> n ... h (q a1) (k a2)",
+            a1=14,
+            a2=14,
+            n=self.num_blocks,
+            h=self.num_heads,
+        ).contiguous()  # (Nblocks, B, 1, W, H, Lq*14, Lk*14)
+        inf = self.stack.blocks[0].attention.attn.inf
+        # Out-of-place add preserves autograd when called during training.
+        return p + (~atom_attn_mask).to(p.dtype).unsqueeze(0).unsqueeze(-3) * (-inf)
+
     def forward(
         self,
-        batch: dict[str, torch.Tensor],
         q: torch.Tensor,
-        c: torch.Tensor,
+        local_attn_index: LocalAttentionIndex,
+        pair_bias: torch.Tensor,
+        single_cond_qk: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """Perform the forward pass.
 
         Parameters
         ----------
-        batch: dict[str, torch.Tensor]
-            The input batch containing 'aatype', 'atom_mask', and 'res_idx'.
         q: torch.Tensor
-            The atom representations of shape (B, N, L, 14, C_a)
-        c: torch.Tensor
-            The conditioning representations of shape (B, N, L, C_a)
+            The atom representations of shape (B, N, L, 14, C_a).
+        local_attn_index: LocalAttentionIndex
+            Precomputed local attention index.
+        pair_bias: torch.Tensor
+            Mask-folded pair bias of shape (Nblocks, B, 1, W, H, Lq*14, Lk*14).
+        single_cond_qk: tuple[torch.Tensor, torch.Tensor]
+            Pre-windowed conditioning tensors for query and key windows.
 
         Returns
         -------
         q : torch.Tensor
-            The updated atom representations of shape (B, N, L, 14, C_a)
+            The updated atom representations of shape (B, N, L, 14, C_a).
         """
-        res_idx = batch["res_idx"].unsqueeze(1)  # (B, 1, L)
-        asym_id = batch["asym_id"].unsqueeze(1)  # (B, 1, L)
-        seq_mask = batch["seq_mask"].unsqueeze(1)  # (B, 1, L)
-        rel_pos = batch["atom_rel_pos"].unsqueeze(1)  # (B, 1, W, Lq, 14, Lk, 14, bins)
-        atom_mask = batch["atom14_mask"].unsqueeze(1)  # (B, 1, L, 14)
-
-        # HACK: Our code is hard-coded to window_size=4 and max_r=4.
-        local_attn_idx = LocalAttentionIndex(
-            res_idx, asym_id, seq_mask, window_size=4, max_r=4
-        )
-        W, Lq, Lk = local_attn_idx.W, local_attn_idx.Lq, local_attn_idx.Lk
-        assert rel_pos.shape[2:7] == (W, Lq, 14, Lk, 14), (
-            f"Expected rel_pos shape (B, 1, {W}, {Lq}, 14, {Lk}, 14), "
-            f"but got {rel_pos.shape}."
-        )
-
-        # Convert the atom positional encodings to attention pair bias.
-        p = self.linear_pair_bais(rel_pos)
-        p = einops.rearrange(
-            p,
-            "... q a1 k a2 (n h) -> n ... h q a1 k a2",
-            a1=14,
-            a2=14,
-            n=self.num_blocks,
-            h=self.num_heads,
-        ).contiguous()  # (Nblocks, B, 1, W, Nheads, Lq, 14, Lk, 14)
-
-        q = self.stack(
+        return self.stack(
             q,  # [B, N, L, 14, C_a]
-            mask=atom_mask,  # [B, 1, L, 14]
-            local_attn_index=local_attn_idx,
-            single_cond=c,
-            pair_bias=p,  # [Nblocks, B, 1, W, Nheads, Lq, 14, Lk, 14]
+            local_attn_index=local_attn_index,
+            single_cond_qk=single_cond_qk,
+            pair_bias=pair_bias,  # [Nblocks, B, 1, W, H, Lq*14, Lk*14]
         )
-        return q
 
 
 class AtomEncoder(nn.Module):
@@ -127,51 +135,44 @@ class AtomEncoder(nn.Module):
             channel_atom, channel_atompair, num_heads, num_blocks
         )
 
+    def embed_conditioning(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute masked atom single conditioning and float atom mask."""
+        aatype = batch["aatype"]  # (B, L, 21)
+        c = self.embedding_atoms(aatype).unflatten(-1, (14, -1))  # (B, L, 14, C_a)
+        c = c.unsqueeze(-4)  # (B, 1, L, 14, C_a)
+        mask = batch["atom14_mask"].unsqueeze(1).to(c.dtype)  # (B, 1, L, 14)
+        mask = mask[..., None]  # (B, 1, L, 14, 1)
+        c = c * mask  # (B, 1, L, 14, C_a)
+        return c, mask
+
     def forward(
         self,
-        batch: dict[str, torch.Tensor],
         r_noisy: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cache: AtomAttentionCache,
+    ) -> torch.Tensor:
         """Perform the forward pass.
         See Section 3.7 Algorithm 5 AtomAttentionEncoder in AlphaFold3 SI
 
         Parameters
         ----------
-        batch: dict[str, torch.Tensor]
-            The input batch containing 'aatype', 'atom_mask', and 'res_idx'.
         r_noisy: torch.Tensor
-            The noisy atom coordinates of shape (B, N, L, 14, 3)
+            The noisy atom coordinates of shape (B, N, L, 14, 3).
+        cache: AtomAttentionCache
+            Precomputed time-independent atom attention tensors.
 
         Returns
         -------
         q : torch.Tensor
-            The atom representations of shape (B, N, L, 14, C_a)
-        c : torch.Tensor
-            The conditioning representations of shape (B, 1, L, 14, C_a)
+            The atom representations of shape (B, N, L, 14, C_a).
         """
-        # Get the atom representations
-        aatype = batch["aatype"]  # (B, L, 21)
-        # Line 1: Create the atom single conditioning
-        c = self.embedding_atoms(aatype).unflatten(-1, (14, -1))  # (B, L, 14, C_a)
-        c = c.unsqueeze(-4)  # (B, 1, L, 14, C_a)
-
-        # Line 7: Initialise the atom single representation as the single conditioning
-        q = c
-        # Line 11: Add the noisy positions
-        q = q + self.linear_in(r_noisy)  # (B, N, L, 14, C_a)
-
-        # Mask out dummy atoms
-        mask = batch["atom14_mask"].unsqueeze(1).to(c.dtype)  # (B, 1, L, 14)
-        q = q * mask[..., None]  # (B, N, L, 14, C_a)
-        c = c * mask[..., None]  # (B, 1, L, 14, C_a)
-
-        # Line 15: Cross attention transformer
-        q = self.stack(batch, q, c)  # (B, N, L, 14, C_a)
-
-        # Mask out dummy atoms
-        q = q * mask[..., None]
-
-        return q, c
+        # (B, N, L, 14, C_a)
+        q = (cache.atom_c + self.linear_in(r_noisy)) * cache.atom_mask_f
+        q = self.stack(
+            q, cache.local_attn_index, cache.enc_pair_bias, cache.atom_c_qk
+        )  # (B, N, L, 14, C_a)
+        return q * cache.atom_mask_f
 
 
 class AtomDecoder(nn.Module):
@@ -193,19 +194,15 @@ class AtomDecoder(nn.Module):
         )
 
     def forward(
-        self, batch: dict[str, torch.Tensor], q: torch.Tensor, c: torch.Tensor
+        self,
+        q: torch.Tensor,
+        cache: AtomAttentionCache,
     ) -> torch.Tensor:
         """Maps updated representations back to raw 3D coordinate updates.
         See Section 3.7 Algorithm 6 AtomAttentionDecoder in AlphaFold3 SI
         """
-        # Line 2: Cross attention transformer
-        q = self.stack(batch, q, c)  # (B, N, L, 14, C_a)
-
-        # Line 3: Map to positions update
+        q = self.stack(
+            q, cache.local_attn_index, cache.dec_pair_bias, cache.atom_c_qk
+        )  # (B, N, L, 14, C_a)
         r_update = self.linear_out(q)  # (B, N, L, 14, 3)
-
-        # Mask out dummy atoms
-        mask = batch["atom14_mask"].unsqueeze(-3)  # (B, 1, L, 14)
-        r_update = r_update * mask[..., None].to(q.dtype)
-
-        return r_update
+        return r_update * cache.atom_mask_f

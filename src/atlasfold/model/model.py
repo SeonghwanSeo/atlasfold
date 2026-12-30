@@ -233,6 +233,7 @@ class AtlasFold(torch.nn.Module):
         mlm_prob: float | None = None,
         num_recycles: int = 3,
         sampling_config: SamplingConfig | None = None,
+        fast_diffusion: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Perform the forward pass.
 
@@ -269,6 +270,8 @@ class AtlasFold(torch.nn.Module):
             The number of recycling steps.
         sampling_config : SamplingConfig
             The configuration for the diffusion sampling process.
+        fast_diffusion : bool, optional
+            Whether to enable TF32 float32 matmul precision during diffusion sampling.
         return_representations : bool
             Whether to return the single and pair representations.
 
@@ -315,7 +318,12 @@ class AtlasFold(torch.nn.Module):
         # Run diffusion heads
         with torch.autocast(self.device.type, enabled=False):
             sample_coords = self.diffusion_head.sample(
-                batch, s, z, num_samples, sampling_config
+                batch,
+                s,
+                z,
+                num_samples,
+                sampling_config,
+                use_tf32=fast_diffusion,
             )
         out["sample_coords"] = sample_coords
 
