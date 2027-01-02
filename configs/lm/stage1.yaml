@@ -1,0 +1,48 @@
+run_name: "stage1"
+output_dir: "result/3b"
+
+model_name: "atlaslm-3b"
+seed: 1
+
+context_length: 512
+pad_to_max: 9_216
+train_batch_size: 64
+val_batch_size: 64
+global_batch_size: 8_192
+num_workers: 8
+pretrained: null
+
+attn_type: "varlen_attn"
+compile: false
+
+use_wandb: true
+
+data:
+  path: "SeonghwanSeo/atlaslm"
+  subsets: ["uniref", "mgnify", "metaclust"]
+  train_weights: [0.36, 0.32, 0.32]
+  num_batches_per_epoch: 10_000
+
+opt:
+  lr: 4e-4
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  weight_decay: 0.01
+  lr_warmup_steps: 5_000
+  lr_decay_steps: 0
+  min_lr_ratio: 0.1
+  decay_type: "linear"
+
+trainer:
+  devices: 8
+  num_nodes: 16
+  max_steps: 1_500_000
+  accelerator: "auto"
+  strategy: "auto"
+  precision: "bf16-mixed"
+  val_check_interval: 1.0
+  gradient_clip_val: 1.0
+  log_every_n_steps: 50
+  checkpoint_every_n_steps: 10_000
+  enable_progress_bar: false
+  accumulate_grad_batches: null

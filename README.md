@@ -190,20 +190,22 @@ The associated prediction structures and evaluation artifacts are available from
 
 ## Checkpoints, data, and benchmark artifacts
 
-Large release artifacts are hosted in the [AtlasFold Google Drive folder](https://drive.google.com/drive/folders/1xjSBmbCFqghWj8xKYuEIDISKoQkCX45I?usp=sharing):
+The AtlasLM pretraining sequence dataset (UniRef, MGnify, and MetaClust) is hosted on Hugging Face at [`SeonghwanSeo/atlaslm`](https://huggingface.co/datasets/SeonghwanSeo/atlaslm).
+Large structural and checkpoint release artifacts are hosted in the [AtlasFold Google Drive folder](https://drive.google.com/drive/folders/1xjSBmbCFqghWj8xKYuEIDISKoQkCX45I?usp=sharing):
 
 | Artifact | Contents |
 | --- | --- |
 | [Intermediate checkpoints](https://drive.google.com/drive/folders/1TDz2Ng4-zYfpTxlqg5wD3MkzwJyL2gTm) | AtlasLM pretraining checkpoints and AtlasFold/AtlasFold-M staged training checkpoints |
+| [Sequence datasets](https://huggingface.co/datasets/SeonghwanSeo/atlaslm) | Sequence datasets for AtlasLM |
 | [Structural datasets](https://drive.google.com/drive/folders/1EiRTKSUL3iD_MQ_0qmj5Sb-2KMh-3kmS) | Processed monomer and multimer training and validation data |
 | [Benchmark artifacts](https://drive.google.com/drive/folders/1KjhQe4yvLMSBEJdxXZ6oC9Wi-pw5a439) | CAMEO22, CASP14, CASP15 and FoldBench results |
 
 
 ## Training
 
-Install the training dependencies with `pip install -e ".[fold,train]"`.
-AtlasFold monomer training uses four progressively longer crop stages, and AtlasFold-M fine-tuning uses three stages initialized from the monomer model.
-See the [training guide](docs/training.md) for optional cuEquivariance installation, data setup, released intermediate checkpoints, complete commands, and configuration overrides, and the [data guide](docs/data.md) for the released dataset layout and provenance.
+Install the training dependencies with `pip install -e ".[lm-train]"` for AtlasLM pretraining or `pip install -e ".[fold,train]"` for structure model training.
+AtlasLM-3B pretraining uses a two-stage masked language modeling schedule, AtlasFold monomer training uses four progressively longer crop stages, and AtlasFold-M fine-tuning uses three stages initialized from the monomer model.
+See the [training guide](docs/training.md) for AtlasLM pretraining, optional cuEquivariance installation, data setup, released intermediate checkpoints, complete commands, and configuration overrides, and the [data guide](docs/data.md) for the released dataset layout and provenance.
 
 ## Citation
 
