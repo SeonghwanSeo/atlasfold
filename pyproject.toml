@@ -48,3 +48,9 @@ train = [
   "pandas",
   "zstandard"
 ]
+lm-train = [
+  "datasets",
+  "lightning", # for training loop
+  "omegaconf",
+  "wandb", # for experiment tracking
+]

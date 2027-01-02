@@ -1,8 +1,22 @@
-# AtlasFold structural datasets
+# AtlasLM and AtlasFold datasets
 
-The processed AtlasFold monomer and multimer training data are distributed from the [AtlasFold structural-data folder](https://drive.google.com/drive/folders/1EiRTKSUL3iD_MQ_0qmj5Sb-2KMh-3kmS).
+The AtlasLM pretraining sequence datasets are distributed on Hugging Face at [`SeonghwanSeo/atlaslm`](https://huggingface.co/datasets/SeonghwanSeo/atlaslm).
+The processed AtlasFold monomer and multimer structural datasets are distributed from the [AtlasFold structural-data folder](https://drive.google.com/drive/folders/1EiRTKSUL3iD_MQ_0qmj5Sb-2KMh-3kmS).
 
-## Dataset inventory
+## Sequence datasets
+
+The [`SeonghwanSeo/atlaslm`](https://huggingface.co/datasets/SeonghwanSeo/atlaslm) repository distributes 70%-identity clustered protein sequence corpora with `train` and `test` splits:
+
+| Subset | Source release | Sequences | 70%-identity clusters | Test clusters |
+| --- | --- | ---: | ---: | ---: |
+| `uniref` | UniRef90 `2026_01` | 188M | 83M | 25,000 |
+| `mgnify` | MGnify `2024_04` | 727M | 375M | 25,000 |
+| `metaclust` | MetaClust `nr90` | 644M | 400M | 25,000 |
+
+Each row represents one 70%-identity sequence cluster with three string columns: `rep_id`, `member_id`, and `sequence`, where cluster members and their sequences are delimited by `;`.
+`scripts/train_lm.py` loads the `train` and `test` splits directly through Hugging Face `datasets` from `SeonghwanSeo/atlaslm` or a local copy of the repository.
+
+## Structural datasets
 
 | Directory | Description | Entries |
 | --- | --- | ---: |
@@ -22,7 +36,7 @@ Multimer complexes can provide multiple effective samples through chain and inte
 `disordered_pdb_esm` records an intermediate monomer dataset used during early development.
 The released final monomer stage configurations use `disordered_pdb_af2`.
 
-## Directory layout
+### Directory layout
 
 ```text
 atlasfold_data/
@@ -41,7 +55,7 @@ Each dataset directory contains a `manifest.msgpack` metadata file and a `struct
 Some datasets also include sequence files, cluster assignments, preprocessing metadata, or template resources.
 `rcsb_multimer` includes `template.lmdb/`, `template_mapping.lmdb/`, and `template_manifest.msgpack` for template-based training.
 
-## Training configuration
+### Training configuration
 
 Set `train.data.data_root` to the extracted root:
 
@@ -55,7 +69,7 @@ The released monomer configurations use `rcsb`, `disordered_pdb_af2`, `mgnify_lo
 The multimer configurations use `rcsb_multimer`, `disordered_pdb_afm`, `mgnify_long`, and `mgnify_short`, with `rcsb_multimer_val` for validation.
 Exact sampling weights differ by stage and are recorded in `configs/monomer/` and `configs/multimer/`.
 
-## Preprocessing
+### Preprocessing
 
 The repository contains preprocessing workflows under `scripts/preprocess/` and `scripts/preprocess_multimer/`.
 Follow the README in each source directory and execute its numbered scripts in order.
@@ -64,4 +78,4 @@ These scripts document how RCSB, distillation, validation, and template resource
 ## Data terms
 
 The AtlasFold source code, model weights, and released datasets are distributed under the MIT License.
-Underlying source records may remain subject to their original providers' terms; consult the RCSB PDB, MGnify, AlphaFold, ESMFold, and other upstream data providers before redistribution or commercial use.
+Underlying source records may remain subject to their original providers' terms; consult UniRef/UniProt (CC BY 4.0), MGnify (CC0 1.0), MetaClust, RCSB PDB, AlphaFold, ESMFold, and other upstream data providers before redistribution or commercial use.
